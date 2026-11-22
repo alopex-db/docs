@@ -23,7 +23,7 @@ publication = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(publication)
 FAILURE_BRANCH = re.compile(r"^report/verify-release-failure-v([0-9]+\.[0-9]+\.[0-9]+|unknown)-([1-9][0-9]*)-([1-9][0-9]*)$")
 
-BRANCH = re.compile(r"^report/verify-release-v(\d+\.\d+\.\d+)-(\d+)-(\d+)$")
+BRANCH = re.compile(r"^report/verify-release-v(\d+\.\d+\.\d+|unknown)-(\d+)-(\d+)$")
 MARKERS = {
     "success": "✅ 全ステップ成功",
     "failure": "❌ 失敗あり",
@@ -50,19 +50,23 @@ def read_run(run_id):
         return json.load(response)
 
 
-def validate_source_run(repo, ref, payload):
+def validate_source_run(repo, ref, payload, require_producing_run=False):
     verifier = payload.get("verifier_commit")
     parent = git(repo, "rev-parse", f"{ref}^").decode().strip()
     if verifier in (None, "unknown"):
-        return  # Historical availability reports did not carry verifier identity.
-    if not re.fullmatch(r"[0-9a-f]{40}", verifier):
-        raise ValueError("invalid verifier commit")
-    if parent != verifier:
+        if not require_producing_run:
+            return  # Historical availability reports did not carry verifier identity.
+        expected = parent
+    else:
+        if not re.fullmatch(r"[0-9a-f]{40}", verifier):
+            raise ValueError("invalid verifier commit")
+        expected = verifier
+    if require_producing_run or parent != expected:
         # A data-only branch need not carry an unmerged verifier's workflow files.
         # The producing Actions run binds the report to the actual tested verifier.
         origin = read_run(payload["identity"]["run_id"])
         if (
-            origin.get("head_sha") != verifier
+            origin.get("head_sha") != expected
             or origin.get("head_repository", {}).get("full_name") != "alopex-db/alopex"
         ):
             raise ValueError("report differs from its producing source run")
@@ -74,6 +78,8 @@ def validate(payload, markdown, version, run_id, attempt, allow_unresolved=False
         or payload.get("version") != version
     ):
         raise ValueError("schema/version mismatch")
+    if version == "unknown" and payload.get("outcome") == "success":
+        raise ValueError("unknown release version cannot be successful")
     identity = payload.get("identity", {})
     if (identity.get("run_id"), identity.get("run_attempt")) != (run_id, int(attempt)):
         raise ValueError("producing run/attempt mismatch")
@@ -238,20 +244,24 @@ def import_ref(repo, ref):
     if changed != paths:
         raise ValueError(f"report commit changes unrelated paths: {branch}")
     blobs = {ext: git(repo, "show", f"{ref}:{stem}.{ext}") for ext in ("md", "json")}
-    payload = validate(json.loads(blobs["json"]), blobs["md"], version, run_id, attempt)
-    # Resolve the immutable public Python tag without executing any incoming code.
-    tag = (
-        git(
-            repo,
-            "rev-parse",
-            f"refs/remotes/alopex/tags/alopex-py-v{version}^{{commit}}",
+    payload = validate(json.loads(blobs["json"]), blobs["md"], version, run_id,
+                       attempt, allow_unresolved=True)
+    unresolved = payload["identity"]["commit"] == "unresolved"
+    if not unresolved:
+        # A resolved source remains bound to the immutable public Python tag.
+        tag = (
+            git(
+                repo,
+                "rev-parse",
+                f"refs/remotes/alopex/tags/alopex-py-v{version}^{{commit}}",
+            )
+            .decode()
+            .strip()
         )
-        .decode()
-        .strip()
-    )
-    if tag != payload["identity"]["commit"]:
-        raise ValueError("report source differs from peeled public tag")
-    validate_source_run(repo, ref, payload)
+        if tag != payload["identity"]["commit"]:
+            raise ValueError("report source differs from peeled public tag")
+    validate_source_run(repo, ref, payload,
+                        require_producing_run=unresolved)
     # Validate collisions before writing either half of the immutable pair.
     for ext, blob in blobs.items():
         target = repo / f"{stem}.{ext}"
@@ -262,7 +272,7 @@ def import_ref(repo, ref):
         target = repo / f"{stem}.{ext}"
         put_immutable(target, blob)
         written.append(target)
-    if payload.get("suite") == "scenarios":
+    if payload.get("suite") == "scenarios" and payload["outcome"] == "success":
         canonical = repo / f"reports/release-verification/v{version}"
         prior_path = Path(str(canonical) + ".json")
         prior = json.loads(prior_path.read_text()) if prior_path.exists() else None
@@ -290,8 +300,8 @@ def main():
     parser.add_argument("--version", default="")
     parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args()
-    if args.version and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
-        parser.error("version must be X.Y.Z")
+    if args.version and not re.fullmatch(r"(?:\d+\.\d+\.\d+|unknown)", args.version):
+        parser.error("version must be X.Y.Z or unknown")
     pattern = f"v{args.version}-*" if args.version else "v*"
     refs = (
         git(

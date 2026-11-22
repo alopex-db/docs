@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -126,6 +127,76 @@ class ReportTests(unittest.TestCase):
         REPORTS.import_ref(self.root, self.ref)
         stored = json.loads((self.root / f"{self.stem}.json").read_text())
         self.assertEqual(stored["outcome"], "incomplete")
+
+    def unresolved_failure(self, version="0.8.16"):
+        self.payload.update(version=version, outcome="failure",
+                            failure_stage="install", suite="scenarios")
+        self.payload["identity"].update(commit="unresolved", tag="unresolved")
+        self.payload["steps"][0]["status"] = "failure"
+        self.md = self.md.replace("v0.8.16", f"v{version}").replace(
+            "✅ 全ステップ成功", "❌ 失敗あり").replace("install ✅", "install ❌")
+        self.stem = f"reports/release-verification/v{version}/run-123-1"
+        self.ref = f"refs/remotes/alopex/report/verify-release-v{version}-123-1"
+
+    def test_unknown_version_failed_pair_is_immutable_and_not_canonical(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        origin = {"head_sha": self.base,
+                  "head_repository": {"full_name": "alopex-db/alopex"}}
+        with patch.object(REPORTS, "read_run", return_value=origin) as read:
+            paths = REPORTS.import_ref(self.root, self.ref)
+            self.assertEqual(len(paths), 2)
+            self.assertEqual(REPORTS.import_ref(self.root, self.ref), paths)
+            read.assert_called_with("123")
+        self.assertFalse((self.root / "reports/release-verification/vunknown.json").exists())
+
+    def test_known_version_unresolved_failure_does_not_replace_canonical(self):
+        self.unresolved_failure()
+        self.publish()
+        canonical = self.root / "reports/release-verification/v0.8.16.json"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text("prior success")
+        with patch.object(REPORTS, "read_run", return_value={
+            "head_sha": self.base,
+            "head_repository": {"full_name": "alopex-db/alopex"},
+        }):
+            REPORTS.import_ref(self.root, self.ref)
+        self.assertEqual(canonical.read_text(), "prior success")
+
+    def test_unresolved_pair_rejects_wrong_producing_run(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        for origin in ({"head_sha": "a" * 40,
+                        "head_repository": {"full_name": "alopex-db/alopex"}},
+                       {"head_sha": self.base,
+                        "head_repository": {"full_name": "someone/else"}}):
+            with self.subTest(origin=origin), \
+                 patch.object(REPORTS, "read_run", return_value=origin):
+                with self.assertRaisesRegex(ValueError, "producing source run"):
+                    REPORTS.import_ref(self.root, self.ref)
+                self.assertFalse((self.root / f"{self.stem}.json").exists())
+
+    def test_unknown_version_success_is_rejected(self):
+        self.payload["version"] = "unknown"
+        self.md = self.md.replace("v0.8.16", "vunknown")
+        self.stem = "reports/release-verification/vunknown/run-123-1"
+        self.ref = "refs/remotes/alopex/report/verify-release-vunknown-123-1"
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "unknown release version"):
+            REPORTS.import_ref(self.root, self.ref)
+
+    def test_unknown_version_dispatch_filter_selects_failed_pair(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        manifest = self.root / "manifest.txt"
+        with patch.object(REPORTS, "read_run", return_value={
+            "head_sha": self.base,
+            "head_repository": {"full_name": "alopex-db/alopex"},
+        }), patch.object(sys, "argv", ["import-release-reports.py", "--repo",
+                                     str(self.root), "--version", "unknown",
+                                     "--manifest", str(manifest)]):
+            REPORTS.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), 2)
 
     def full_scenarios(self):
         names = [
