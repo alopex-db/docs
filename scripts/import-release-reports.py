@@ -30,6 +30,122 @@ MARKERS = {
     "incomplete": "⚠️ 未完了",
 }
 
+# Fixed public metadata from the v0.8.17 verifier source. Descriptions are
+# pinned by digest so an incoming report cannot choose its own public prose.
+PUBLIC_STEP_DIGESTS = {
+    "コンテナイメージビルド": "e821b6c1170aa1530067b7e094260a7a7eb3a537017f041eac5e01040e615053",
+    "verify-release-embedded ビルド": "a226b74f816f1269ae480766f2b8796e6f2be70892fdb54e5847b1d9309b19c4",
+    "公開版 alopex-embedded 実行時依存 smoke": "214c1aec25163ea7f9fedcbe6ee11e9a9a8461a9c8f1f3b7822ae04e2d5c33cb",
+    "公開版 SQL transaction failure conformance": "a50cc743b59e1c62132b197dc185674596d6dd8ce17874bbb08c3691019b6448",
+    "mode-parity 検証 (verify.py)": "9782a297f6a592699f3547df579eef3c3ef1c20eb4375caebb8bc4d607910300",
+    "mode-parity デモ (demo.py)": "ad30877fee8974cabb9b8247f718af1f363d00144a21b1c72aabaa442ed4cbf7",
+    "v0.7 機能デモ: demo_cluster.py": "6f227ec223e049dba94d876e3052a54b65812cded54642702cbd49002477be23",
+    "v0.7 機能デモ: demo_routing.py": "f3da151902619ed973278c24fe50030616e48e96bb3ad90cb9cd2c9d3732c79a",
+    "v0.7 機能デモ: demo_dataframe_p3.py": "9a8545dc62f1c8b4de25ef02f91f7b92faecfcce813345278f966f83b182a40e",
+    "v{version} 回帰保証: alopex-sql aggregate state/distinct/parallel": "baa33337075357d504d4f87d8e31ed3b28cc3b024b658523be96120f48e4a78d",
+    "v{version} SQL scalar/PRAGMA 動作保証": "9e0a739df78c4954a17186f0773fd38cb9435c12a7fcd0425a4361334c2794bb",
+    "v{version} v0.8 SQL correctness incl. native JSON/JSONB, JSON-on-TEXT, FETCH/WITH TIES pagination, TRY_CAST, standard predicates, frames, named WINDOW, and QUALIFY (demo_sql_v08.py)": "2d514db701ca9dadfcecf6f1a1895e669feaf7a5e11c0795a9b2dcdf439683a5",
+    "v{version} v0.8.11 SQL mutation contracts": "f58e5ba2ebdf6b984bf1bfd3e7ce5643f19fda0857d142760b94fa8ff22137ff",
+    "v{version} 組み込み API サーフェス (demo_api_surfaces.py)": "d2719b04c007f1174df5dd68d6d14c4b683a6d5f7e233515b5cf94626e05f4bf",
+    "v{version} ベクトル検索 API (demo_vector_api.py)": "8dc52f9dbf322e1d04216709d8db5e5fbb35706813b10632aab3408496881a26",
+    "v{version} Embedded API 全シナリオ": "19000ceda511ec89aed8cac1ac9ccb8b5d043d9943234837c84bc4535763f420",
+    "public package availability": "9918f51027cf3d0bef1f2978dae18f5c87ba785d74241c937ee4a2d93b64ae2e",
+    "v{version} public vector scenario": "5fee782707e98db00f2f43ab54e4120e5dcefeca7f991abdf6c82607fc6f24d7",
+    "Core latest after Python publication": "66de22e7e3e70d832770cf2cae3ed830811bf30b3502ad5b7e54f2846cfebdc6",
+    "workflow orchestration": "c3767642bc65137beb40961c952b79c1dc01f517091542fab49ef7fb775b6536",
+}
+REPORT_FIELDS = {"schema", "version", "started_at", "completed_at", "outcome",
+                 "failure_stage", "environment", "identity", "steps"}
+ENVIRONMENT_FIELDS = {"package_source", "rust", "nim", "python"}
+IDENTITY_FIELDS = {"commit", "tag", "run_id", "run_attempt", "run_url", "responsibility"}
+STEP_FIELDS = {"name", "status", "description", "duration_ms", "log_excerpt", "diagnostics"}
+PUBLIC_RESPONSIBILITY = "Stable Delivery / downstream availability"
+
+
+def strict_public_pair(payload, markdown, version):
+    """Admit only the source-defined, publishable v0.8.17 report shape."""
+    environment = payload.get("environment")
+    identity = payload.get("identity")
+    if (set(payload) != REPORT_FIELDS or not isinstance(environment, dict)
+            or set(environment) != ENVIRONMENT_FIELDS or not isinstance(identity, dict)
+            or set(identity) != IDENTITY_FIELDS):
+        raise ValueError("invalid public report fields")
+    if (environment["package_source"] != "crates.io / PyPI"
+            or environment["python"] != "3.11"
+            or type(environment["rust"]) is not str
+            or environment["rust"] not in {"1.96", "unknown"}
+            or type(environment["nim"]) is not str
+            or environment["nim"] not in {"nimlang/nim:2.2", "unknown"}
+            or identity["responsibility"] != PUBLIC_RESPONSIBILITY):
+        raise ValueError("invalid public report environment or responsibility")
+    timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
+    if (not isinstance(payload["started_at"], str)
+            or not re.fullmatch(timestamp, payload["started_at"])
+            or not isinstance(payload["completed_at"], str)
+            or not re.fullmatch(timestamp, payload["completed_at"])):
+        raise ValueError("invalid public report time")
+    if not isinstance(payload["steps"], list):
+        raise ValueError("invalid public report steps")
+    for step in payload["steps"]:
+        if not isinstance(step, dict) or set(step) != STEP_FIELDS:
+            raise ValueError("invalid public report step fields")
+        name, description = step["name"], step["description"]
+        if not isinstance(name, str) or not isinstance(description, str):
+            raise ValueError("invalid public report metadata")
+        template = name.replace(f"v{version}", "v{version}") if version != "unknown" else name
+        normalized = description.replace(f"v{version}", "v{version}") if version != "unknown" else description
+        expected = PUBLIC_STEP_DIGESTS.get(template)
+        if (expected is None or ("{version}" in template and version == "unknown")
+                or hashlib.sha256(normalized.encode()).hexdigest() != expected):
+            raise ValueError("invalid public report metadata")
+        duration = step["duration_ms"]
+        if (duration is not None and (type(duration) is not int or not 0 <= duration <= 604800000)):
+            raise ValueError("invalid public report duration")
+        if step["log_excerpt"] != [] or step["diagnostics"] != []:
+            raise ValueError("private diagnostic in public report")
+    if markdown != render_public_pair(payload).encode():
+        raise ValueError("public Markdown differs from validated report")
+
+
+def render_public_pair(payload):
+    """Independent receiver copy of the fixed verifier Markdown layout."""
+    version = payload["version"]
+    status = payload["outcome"]
+    lines = [f"# リリース確認レポート: v{version}", "",
+             f"> 総合結果: **{MARKERS[status]}**", ""]
+    if status == "success":
+        lines += [f"v{version} は、PyPIから完全一致wheelを取得し、隔離先への導入と",
+                  "最小importが成功している。既知機能・実行経路・性能の正しさは、",
+                  "対象commitのDevelopment CI / Extended Verificationが所有する。"]
+    elif status == "failure":
+        lines.append(f"v{version} の確認中に失敗したステップがある。詳細は下記を参照。")
+    else:
+        lines.append(f"v{version} の確認は完了していない。完了済みの証跡と中断段階を下記に残す。")
+    lines += ["", "## ステップ", ""]
+    for index, step in enumerate(payload["steps"], 1):
+        mark = {"success": "✅", "failure": "❌", "incomplete": "⚠️"}[step["status"]]
+        lines += [f"### {index}. {step['name']} {mark}", "", step["description"], ""]
+        if step["duration_ms"] is not None:
+            lines += [f"> 実行時間: **{step['duration_ms'] / 1000:.3f} 秒**", ""]
+    env, identity = payload["environment"], payload["identity"]
+    lines += ["---", "", "## 検証環境", "", "| 項目 | 値 |", "|---|---|",
+              f"| 対象バージョン | v{version} |",
+              f"| 開始日時 (UTC) | {payload['started_at']} |",
+              f"| 終了日時 (UTC) | {payload['completed_at']} |",
+              f"| パッケージ取得元 | {env['package_source']} |",
+              "| ソースビルド | なし(公開パッケージのみ使用) |",
+              f"| Rust | `{env['rust']}` |",
+              f"| Nim(ビルド専用イメージ) | `{env['nim']}` |",
+              f"| Python | `{env['python']}` |", "",
+              "## 証跡", "", "| 項目 | 値 |", "|---|---|",
+              f"| Commit | `{identity['commit']}` |",
+              f"| Tag | `{identity['tag']}` |",
+              f"| Run | `{identity['run_id']}` / attempt `{identity['run_attempt']}` |",
+              f"| 責務層 | {identity['responsibility']} |",
+              f"| 失敗段階 | {payload['failure_stage'] or 'なし'} |",
+              f"| 実行 | {identity['run_url']} |", ""]
+    return "\n".join(lines)
+
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args])
@@ -73,6 +189,8 @@ def validate_source_run(repo, ref, payload, require_producing_run=False):
 
 
 def validate(payload, markdown, version, run_id, attempt, allow_unresolved=False):
+    if not isinstance(payload, dict):
+        raise ValueError("invalid report object")
     if (
         payload.get("schema") != "alopex-release-verification/v2"
         or payload.get("version") != version
@@ -117,6 +235,8 @@ def validate(payload, markdown, version, run_id, attempt, allow_unresolved=False
     )
     if payload.get("failure_stage") != expected_stage:
         raise ValueError("failure stage inconsistent with scenarios")
+    if version == "unknown" or tuple(map(int, version.split("."))) >= (0, 8, 17):
+        strict_public_pair(payload, markdown, version)
     text = markdown.decode("utf-8")
     if (
         not text.startswith(f"# リリース確認レポート: v{version}\n")

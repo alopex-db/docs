@@ -1,4 +1,5 @@
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import subprocess
@@ -137,6 +138,35 @@ class ReportTests(unittest.TestCase):
             "✅ 全ステップ成功", "❌ 失敗あり").replace("install ✅", "install ❌")
         self.stem = f"reports/release-verification/v{version}/run-123-1"
         self.ref = f"refs/remotes/alopex/report/verify-release-v{version}-123-1"
+        if version == "unknown" or version == "0.8.17":
+            self.public_report(version, "failure")
+
+    def public_report(self, version="0.8.17", outcome="success"):
+        self.payload = {
+            "schema": "alopex-release-verification/v2",
+            "version": version,
+            "started_at": "2026-10-20T00:00:00.123456Z",
+            "completed_at": "2026-10-20T00:00:01.123456Z",
+            "outcome": outcome,
+            "failure_stage": None if outcome == "success" else "workflow orchestration",
+            "environment": {"package_source": "crates.io / PyPI",
+                            "rust": "1.96", "nim": "nimlang/nim:2.2", "python": "3.11"},
+            "identity": {
+                "commit": self.base if outcome == "success" else "unresolved",
+                "tag": f"alopex-py-v{version}" if outcome == "success" else "unresolved",
+                "run_id": "123", "run_attempt": 1,
+                "run_url": "https://github.com/alopex-db/alopex/actions/runs/123",
+                "responsibility": "Stable Delivery / downstream availability",
+            },
+            "steps": [{
+                "name": "workflow orchestration", "status": outcome,
+                "description": "A verification workflow step failed or was skipped; see the recorded step outcomes.",
+                "duration_ms": None, "log_excerpt": [], "diagnostics": [],
+            }],
+        }
+        self.md = REPORTS.render_public_pair(self.payload)
+        self.stem = f"reports/release-verification/v{version}/run-123-1"
+        self.ref = f"refs/remotes/alopex/report/verify-release-v{version}-123-1"
 
     def test_unknown_version_failed_pair_is_immutable_and_not_canonical(self):
         self.unresolved_failure("unknown")
@@ -184,6 +214,39 @@ class ReportTests(unittest.TestCase):
         self.publish()
         with self.assertRaisesRegex(ValueError, "unknown release version"):
             REPORTS.import_ref(self.root, self.ref)
+
+    def test_public_pair_accepts_typed_outcomes(self):
+        for outcome in ("success", "failure", "incomplete"):
+            with self.subTest(outcome=outcome):
+                self.public_report(outcome=outcome)
+                REPORTS.validate(self.payload, self.md.encode(), "0.8.17", "123", "1",
+                                 allow_unresolved=True)
+
+    def test_public_pair_rejects_private_fields_and_markdown(self):
+        for layer in ("report", "environment", "identity", "step", "description",
+                      "log_excerpt", "diagnostics", "markdown"):
+            with self.subTest(layer=layer):
+                self.public_report(outcome="failure")
+                payload = copy.deepcopy(self.payload)
+                md = self.md.encode()
+                private = "/private/operator/run.log"
+                if layer == "report":
+                    payload["private_path"] = private
+                elif layer == "environment":
+                    payload["environment"]["private_path"] = private
+                elif layer == "identity":
+                    payload["identity"]["private_path"] = private
+                elif layer == "step":
+                    payload["steps"][0]["private_path"] = private
+                elif layer == "description":
+                    payload["steps"][0]["description"] = private
+                elif layer in ("log_excerpt", "diagnostics"):
+                    payload["steps"][0][layer] = [private]
+                else:
+                    md += ("\n" + private).encode()
+                with self.assertRaises(ValueError):
+                    REPORTS.validate(payload, md, "0.8.17", "123", "1",
+                                     allow_unresolved=True)
 
     def test_unknown_version_dispatch_filter_selects_failed_pair(self):
         self.unresolved_failure("unknown")
