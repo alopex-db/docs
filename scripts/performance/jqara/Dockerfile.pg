@@ -1,0 +1,10 @@
+# PostgreSQL 17 + pgvector 0.8.7 + PGroonga (Groonga APT, PGDG build)
+FROM pgvector/pgvector:0.8.7-pg17-trixie
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates wget lsb-release \
+ && wget -q https://packages.groonga.org/debian/groonga-apt-source-latest-trixie.deb \
+ && apt-get install -y ./groonga-apt-source-latest-trixie.deb \
+ && rm groonga-apt-source-latest-trixie.deb \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-17-pgdg-pgroonga \
+ && rm -rf /var/lib/apt/lists/*
