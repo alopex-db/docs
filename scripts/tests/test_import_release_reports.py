@@ -56,6 +56,8 @@ class ReportTests(unittest.TestCase):
             "completed_at": "2026-10-20T00:00:01Z",
             "outcome": "success",
             "failure_stage": None,
+            "suite": "availability",
+            "environment": {"package_source": "crates.io / PyPI", "rust": "1.96", "nim": "nimlang/nim:2.2", "python": "3.11"},
             "steps": [{"name": "install", "status": "success"}],
         }
         self.md = "# リリース確認レポート: v0.8.16\n\n> 総合結果: **✅ 全ステップ成功**\n\n### 1. install ✅\n"
@@ -105,6 +107,16 @@ class ReportTests(unittest.TestCase):
         self.publish(extra=True)
         with self.assertRaisesRegex(ValueError, "unrelated"):
             REPORTS.import_ref(self.root, self.ref)
+
+    def test_rejects_private_logs_even_on_historical_versions(self):
+        self.payload["steps"][0].update(
+            log_excerpt=["private runner diagnostic"],
+            diagnostics=["private runner diagnostic"],
+        )
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "private diagnostics"):
+            REPORTS.import_ref(self.root, self.ref)
+        self.assertFalse((self.root / f"{self.stem}.json").exists())
 
     def test_rejects_wrong_source_tag(self):
         self.payload["identity"]["commit"] = "a" * 40
@@ -158,6 +170,8 @@ class ReportTests(unittest.TestCase):
                 "run_url": "https://github.com/alopex-db/alopex/actions/runs/123",
                 "responsibility": "Stable Delivery / downstream availability",
             },
+            "suite": "availability",
+            "verifier_commit": self.base,
             "steps": [{
                 "name": "workflow orchestration", "status": outcome,
                 "description": "A verification workflow step failed or was skipped; see the recorded step outcomes.",

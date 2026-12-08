@@ -1,7 +1,9 @@
 import json
 import subprocess
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 import test_import_release_reports as fixtures
 
@@ -45,6 +47,15 @@ class PublicationReportsTests(unittest.TestCase):
         fixtures.git(self.root, "reset", "--hard", self.case.base)
         return record, blobs
 
+    def test_receiver_handles_dispatch_and_keeps_scheduled_recovery(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/publish-release-verification.yml").read_text()
+        self.assertIn("repository_dispatch:", workflow)
+        self.assertIn("types: [release-verification-ready]", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn('cron: "*/15 * * * *"', workflow)
+        self.assertIn("+refs/heads/report/verify-release-*", workflow)
+        self.assertIn("REQUESTED_VERSION", workflow)
+
     def test_import_keeps_successful_original_and_failure_separate_on_retry(self):
         record, blobs = self.publish()
         for _ in range(2):
@@ -66,6 +77,20 @@ class PublicationReportsTests(unittest.TestCase):
         paths = receiver.import_ref(self.root, self.ref)
         self.assertEqual({str(p.relative_to(self.root)): p.read_bytes() for p in paths}, blobs)
         self.assertIsNone(record["verification"])
+
+    def test_version_dispatch_selects_publication_failure_branch(self):
+        record, blobs = self.publish(original=False, version="0.8.16")
+        manifest = self.root / "manifest.txt"
+        with patch.object(sys, "argv", ["import-release-reports.py", "--repo",
+                                        str(self.root), "--version", "0.8.16",
+                                        "--manifest", str(manifest)]):
+            receiver.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), len(blobs))
+        self.assertEqual(
+            {str(path.relative_to(self.root)): path.read_bytes() for path in
+             (self.root / contract.stem(record)).parent.glob("*-publication-failure.*")},
+            {path: data for path, data in blobs.items() if "publication-failure" in path},
+        )
 
     def test_original_collision_prevents_all_new_writes(self):
         record, _ = self.publish()

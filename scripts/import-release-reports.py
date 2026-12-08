@@ -55,11 +55,19 @@ PUBLIC_STEP_DIGESTS = {
     "workflow orchestration": "c3767642bc65137beb40961c952b79c1dc01f517091542fab49ef7fb775b6536",
 }
 REPORT_FIELDS = {"schema", "version", "started_at", "completed_at", "outcome",
-                 "failure_stage", "environment", "identity", "steps"}
+                 "failure_stage", "environment", "identity", "suite",
+                 "verifier_commit", "steps"}
 ENVIRONMENT_FIELDS = {"package_source", "rust", "nim", "python"}
 IDENTITY_FIELDS = {"commit", "tag", "run_id", "run_attempt", "run_url", "responsibility"}
 STEP_FIELDS = {"name", "status", "description", "duration_ms", "log_excerpt", "diagnostics"}
 PUBLIC_RESPONSIBILITY = "Stable Delivery / downstream availability"
+LEGACY_0816_SOURCE = "6e2c91311f7e6f1e985b322991283d02a95251ae"
+LEGACY_0816_STEP_DIGESTS = {
+    "公開パッケージの隔離インストール": "bf793cc087d0988fd45f093742e6a631a2c603711a25018cb4a13fe3bafbcbb4",
+    "v0.7 機能デモ: demo_dataframe_p3.py": "814187102e0ecd31a74b92331c4ab94b1526f2ef84edd275eee02ee7722e82d2",
+    "v{version} Embedded API 全シナリオ": "dd073785a9d70c41b5da07e99ca9f5f03367f92ad8a51e00e4f88598cd96274a",
+    "v{version} public vector scenario": "4434ced57cf6b560daf0616bee26db791643300d7f96c1480acfc3c815498b14",
+}
 
 
 def strict_public_pair(payload, markdown, version):
@@ -70,13 +78,21 @@ def strict_public_pair(payload, markdown, version):
             or set(environment) != ENVIRONMENT_FIELDS or not isinstance(identity, dict)
             or set(identity) != IDENTITY_FIELDS):
         raise ValueError("invalid public report fields")
+    legacy_0816 = version == "0.8.16" and payload.get("verifier_commit") == LEGACY_0816_SOURCE
+    allowed_rust = {"1.96", "unknown"}
+    allowed_nim = {"nimlang/nim:2.2", "unknown"}
+    allowed_responsibilities = {PUBLIC_RESPONSIBILITY}
+    if legacy_0816:
+        allowed_rust.add("rustc 1.96.0 (ac68faa20 2026-05-25)")
+        allowed_nim.add("not used (parser bundled in public crates)")
+        allowed_responsibilities.add("Public package scenarios")
     if (environment["package_source"] != "crates.io / PyPI"
             or environment["python"] != "3.11"
             or type(environment["rust"]) is not str
-            or environment["rust"] not in {"1.96", "unknown"}
+            or environment["rust"] not in allowed_rust
             or type(environment["nim"]) is not str
-            or environment["nim"] not in {"nimlang/nim:2.2", "unknown"}
-            or identity["responsibility"] != PUBLIC_RESPONSIBILITY):
+            or environment["nim"] not in allowed_nim
+            or identity["responsibility"] not in allowed_responsibilities):
         raise ValueError("invalid public report environment or responsibility")
     timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
     if (not isinstance(payload["started_at"], str)
@@ -86,6 +102,10 @@ def strict_public_pair(payload, markdown, version):
         raise ValueError("invalid public report time")
     if not isinstance(payload["steps"], list):
         raise ValueError("invalid public report steps")
+    if payload["suite"] not in {"availability", "scenarios"}:
+        raise ValueError("invalid public report suite")
+    if not re.fullmatch(r"[0-9a-f]{40}", payload["verifier_commit"]):
+        raise ValueError("invalid public verifier identity")
     for step in payload["steps"]:
         if not isinstance(step, dict) or set(step) != STEP_FIELDS:
             raise ValueError("invalid public report step fields")
@@ -94,7 +114,8 @@ def strict_public_pair(payload, markdown, version):
             raise ValueError("invalid public report metadata")
         template = name.replace(f"v{version}", "v{version}") if version != "unknown" else name
         normalized = description.replace(f"v{version}", "v{version}") if version != "unknown" else description
-        expected = PUBLIC_STEP_DIGESTS.get(template)
+        expected = (LEGACY_0816_STEP_DIGESTS.get(template) if legacy_0816 else None)
+        expected = expected or PUBLIC_STEP_DIGESTS.get(template)
         if (expected is None or ("{version}" in template and version == "unknown")
                 or hashlib.sha256(normalized.encode()).hexdigest() != expected):
             raise ValueError("invalid public report metadata")
@@ -111,9 +132,18 @@ def render_public_pair(payload):
     """Independent receiver copy of the fixed verifier Markdown layout."""
     version = payload["version"]
     status = payload["outcome"]
+    summaries = {
+        "success": "✅ 全ステップ成功",
+        "failure": "❌ 失敗あり",
+        "incomplete": "⚠️ 未完了",
+    }
     lines = [f"# リリース確認レポート: v{version}", "",
-             f"> 総合結果: **{MARKERS[status]}**", ""]
-    if status == "success":
+             f"> 総合結果: **{summaries[status]}**", ""]
+    if status == "success" and payload.get("suite") == "scenarios":
+        lines += [f"v{version} の crates.io / PyPI 公開パッケージを使い、下記の全シナリオを実行した。",
+                  "ライブラリ、ファイル永続化、CLI、HTTP、gRPC、単一メンバーのcluster-aware経路を確認した。",
+                  "各ステップの結果と実行時間を以下に示す。"]
+    elif status == "success":
         lines += [f"v{version} は、PyPIから完全一致wheelを取得し、隔離先への導入と",
                   "最小importが成功している。既知機能・実行経路・性能の正しさは、",
                   "対象commitのDevelopment CI / Extended Verificationが所有する。"]
@@ -133,11 +163,15 @@ def render_public_pair(payload):
               f"| 開始日時 (UTC) | {payload['started_at']} |",
               f"| 終了日時 (UTC) | {payload['completed_at']} |",
               f"| パッケージ取得元 | {env['package_source']} |",
-              "| ソースビルド | なし(公開パッケージのみ使用) |",
+              "| Rust製品の導入 | crates.ioの公開crateをコンパイル（作業コピーの製品コードは使用しない） |"
+              if payload.get("suite") == "scenarios"
+              else "| ソースビルド | なし(公開パッケージのみ使用) |",
               f"| Rust | `{env['rust']}` |",
               f"| Nim(ビルド専用イメージ) | `{env['nim']}` |",
               f"| Python | `{env['python']}` |", "",
               "## 証跡", "", "| 項目 | 値 |", "|---|---|",
+              f"| 検証スイート | {payload.get('suite', 'availability')} |",
+              f"| Verifier commit | `{payload.get('verifier_commit', 'unknown')}` |",
               f"| Commit | `{identity['commit']}` |",
               f"| Tag | `{identity['tag']}` |",
               f"| Run | `{identity['run_id']}` / attempt `{identity['run_attempt']}` |",
@@ -220,6 +254,8 @@ def validate(payload, markdown, version, run_id, attempt, allow_unresolved=False
         not isinstance(s, dict) or s.get("status") not in MARKERS for s in steps
     ):
         raise ValueError("invalid steps")
+    if any(s.get("log_excerpt", []) != [] or s.get("diagnostics", []) != [] for s in steps):
+        raise ValueError("private diagnostics are not publishable")
     status = (
         "failure"
         if any(s["status"] == "failure" for s in steps)
@@ -235,7 +271,10 @@ def validate(payload, markdown, version, run_id, attempt, allow_unresolved=False
     )
     if payload.get("failure_stage") != expected_stage:
         raise ValueError("failure stage inconsistent with scenarios")
-    if version == "unknown" or tuple(map(int, version.split("."))) >= (0, 8, 17):
+    legacy_0816 = (version == "0.8.16" and payload.get("suite") == "scenarios"
+                   and payload.get("verifier_commit") == LEGACY_0816_SOURCE)
+    if (version == "unknown" or tuple(map(int, version.split("."))) >= (0, 8, 17)
+            or legacy_0816):
         strict_public_pair(payload, markdown, version)
     text = markdown.decode("utf-8")
     if (
