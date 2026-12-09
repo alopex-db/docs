@@ -55,6 +55,12 @@ class PublicationReportsTests(unittest.TestCase):
         self.assertIn('cron: "*/15 * * * *"', workflow)
         self.assertIn("+refs/heads/report/verify-release-*", workflow)
         self.assertIn("REQUESTED_VERSION", workflow)
+        self.assertIn("ref: ${{ github.ref }}", workflow)
+        self.assertIn('"fix/431-report-failure-ingest"', workflow)
+        self.assertIn('"HEAD:refs/heads/${TARGET_BRANCH}"', workflow)
+        self.assertIn('"refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"', workflow)
+        self.assertIn('"origin/${TARGET_BRANCH}:${report}"', workflow)
+        self.assertIn("failure-only branch inputs cannot target docs main", workflow)
 
     def test_import_keeps_successful_original_and_failure_separate_on_retry(self):
         record, blobs = self.publish()
@@ -91,6 +97,25 @@ class PublicationReportsTests(unittest.TestCase):
              (self.root / contract.stem(record)).parent.glob("*-publication-failure.*")},
             {path: data for path, data in blobs.items() if "publication-failure" in path},
         )
+
+    def test_branch_e2e_imports_only_the_exact_failure_run_and_attempt(self):
+        record, blobs = self.publish(original=True)
+        wrong = "refs/remotes/alopex/report/verify-release-failure-v0.8.16-123-9"
+        fixtures.git(self.root, "update-ref", wrong, self.ref)
+        manifest = self.root / "branch-manifest.txt"
+        with patch.object(sys, "argv", [
+            "import-release-reports.py", "--repo", str(self.root),
+            "--version", "0.8.16", "--failure-run-id", "123",
+            "--failure-attempt", "2", "--manifest", str(manifest),
+        ]):
+            receiver.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), 4)
+        self.assertEqual(
+            {str(path.relative_to(self.root)): path.read_bytes() for path in
+             (self.root / contract.stem(record)).parent.glob("run-123-1.*")},
+            {path: data for path, data in blobs.items() if "-publication-failure." not in path},
+        )
+        self.assertFalse((self.root / "reports/release-verification/v0.8.16.json").exists())
 
     def test_original_collision_prevents_all_new_writes(self):
         record, _ = self.publish()

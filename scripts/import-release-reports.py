@@ -457,22 +457,46 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--version", default="")
+    parser.add_argument("--failure-run-id", default="")
+    parser.add_argument("--failure-attempt", default="")
     parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args()
     if args.version and not re.fullmatch(r"(?:\d+\.\d+\.\d+|unknown)", args.version):
         parser.error("version must be X.Y.Z or unknown")
-    pattern = f"v{args.version}-*" if args.version else "v*"
-    refs = (
-        git(
+    if bool(args.failure_run_id) != bool(args.failure_attempt):
+        parser.error("failure run ID and attempt must be supplied together")
+    if args.failure_run_id:
+        if (not args.version
+                or not re.fullmatch(r"[1-9][0-9]*", args.failure_run_id)
+                or not re.fullmatch(r"[1-9][0-9]*", args.failure_attempt)):
+            parser.error("failure-only import requires a valid version, run ID, and attempt")
+        failure_branch = (
+            f"report/verify-release-failure-v{args.version}-"
+            f"{args.failure_run_id}-{args.failure_attempt}"
+        )
+        ref = f"refs/remotes/alopex/{failure_branch}"
+        failure_refs = git(
             args.repo,
             "for-each-ref",
             "--format=%(refname)",
-            f"refs/remotes/alopex/report/verify-release-{pattern}",
-            f"refs/remotes/alopex/report/verify-release-failure-{pattern}",
+            "refs/remotes/alopex/report/verify-release-failure-v*",
+        ).decode().splitlines()
+        refs = [candidate for candidate in failure_refs if candidate == ref]
+        if not refs:
+            raise SystemExit("exact publication failure branch is missing")
+    else:
+        pattern = f"v{args.version}-*" if args.version else "v*"
+        refs = (
+            git(
+                args.repo,
+                "for-each-ref",
+                "--format=%(refname)",
+                f"refs/remotes/alopex/report/verify-release-{pattern}",
+                f"refs/remotes/alopex/report/verify-release-failure-{pattern}",
+            )
+            .decode()
+            .splitlines()
         )
-        .decode()
-        .splitlines()
-    )
     paths = set()
     for ref in refs:
         paths.update(import_ref(args.repo, ref))

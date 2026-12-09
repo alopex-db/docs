@@ -9,6 +9,15 @@ on:
         description: "Published Alopex version to import (X.Y.Z); empty imports every pending report"
         required: false
         type: string
+      failure_run_id:
+        description: "Exact retained publication-failure run for branch-scoped Issue 431 recovery"
+        required: false
+        type: string
+      failure_attempt:
+        description: "Exact retained publication-failure attempt"
+        required: false
+        default: ""
+        type: string
   schedule:
     - cron: "*/15 * * * *"
 
@@ -27,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Import reports from Alopex CI
@@ -35,21 +44,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ github.event.inputs.version || github.event.client_payload.version || '' }}
+          FAILURE_RUN_ID: ${{ github.event.inputs.failure_run_id || '' }}
+          FAILURE_ATTEMPT: ${{ github.event.inputs.failure_attempt || '' }}
         shell: bash
         run: |
           set -euo pipefail
+          target_branch="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            [[ -z "${FAILURE_RUN_ID}" && -z "${FAILURE_ATTEMPT}" ]] || {
+              echo "failure-only branch inputs cannot target docs main" >&2
+              exit 1
+            }
+          else
+            [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]] || {
+              echo "non-main receiver refs require workflow_dispatch" >&2
+              exit 1
+            }
+            [[ "${target_branch}" == "fix/431-report-failure-ingest" ]] || {
+              echo "unsupported docs candidate branch" >&2
+              exit 1
+            }
+            [[ "${REQUESTED_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+|unknown)$ ]] || {
+              echo "branch recovery requires an exact report version" >&2
+              exit 1
+            }
+            [[ "${FAILURE_RUN_ID}" =~ ^[1-9][0-9]*$ && "${FAILURE_ATTEMPT}" =~ ^[1-9][0-9]*$ ]] || {
+              echo "branch recovery requires an exact failure run and attempt" >&2
+              exit 1
+            }
+          fi
+          echo "TARGET_BRANCH=${target_branch}" >> "${GITHUB_ENV}"
+          echo "target_branch=${target_branch}" >> "${GITHUB_OUTPUT}"
           git remote add alopex https://github.com/alopex-db/alopex.git
 
-          # Pull normal and independent publication-failure branches. The
-          # reviewed importer validates names, paths, schemas and exact bytes.
-          git fetch --force --quiet alopex \
-            '+refs/heads/report/verify-release-*:refs/remotes/alopex/report/verify-release-*'
+          # Branch recovery imports only the exact retained failure branch;
+          # production events retain the existing all-pending import route.
+          if [[ -n "${FAILURE_RUN_ID}" ]]; then
+            failure_branch="report/verify-release-failure-v${REQUESTED_VERSION}-${FAILURE_RUN_ID}-${FAILURE_ATTEMPT}"
+            git fetch --force --quiet alopex \
+              "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+          else
+            git fetch --force --quiet alopex \
+              '+refs/heads/report/verify-release-*:refs/remotes/alopex/report/verify-release-*'
+          fi
 
           git fetch --force --quiet alopex \
             '+refs/tags/alopex-py-v*:refs/remotes/alopex/tags/alopex-py-v*'
-          python3 scripts/import-release-reports.py --repo "${GITHUB_WORKSPACE}" \
-            --version "${REQUESTED_VERSION}" \
-            --manifest "${RUNNER_TEMP}/release-verification-hashes"
+          import_args=(--repo "${GITHUB_WORKSPACE}" --version "${REQUESTED_VERSION}" \
+            --manifest "${RUNNER_TEMP}/release-verification-hashes")
+          if [[ -n "${FAILURE_RUN_ID}" ]]; then
+            import_args+=(--failure-run-id "${FAILURE_RUN_ID}" \
+              --failure-attempt "${FAILURE_ATTEMPT}")
+          fi
+          python3 scripts/import-release-reports.py "${import_args[@]}"
+          if [[ -n "${FAILURE_RUN_ID}" ]]; then
+            [[ "$(wc -l < "${RUNNER_TEMP}/release-verification-hashes" | tr -d ' ')" == 4 ]] || {
+              echo "exact recovery bundle must contain four public files" >&2
+              exit 1
+            }
+          fi
 
           if [[ -z "$(git status --porcelain -- reports/release-verification)" ]]; then
             echo "changed=false" >> "${GITHUB_OUTPUT}"
@@ -63,25 +116,29 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*release_reports.py'
           bash scripts/check-public-surface.sh
 
-      - name: Publish verified reports to main
+      - name: Publish verified reports to the selected branch
         if: steps.reports.outputs.changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add reports/release-verification
+          while IFS=$'\t' read -r report expected; do
+            [[ -n "${report}" ]]
+            git add -- "${report}"
+          done < "${RUNNER_TEMP}/release-verification-hashes"
           git commit -m "docs(release): publish verified release reports"
-          git push origin HEAD:refs/heads/main
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
 
       - name: Verify published report bytes
         shell: bash
         run: |
           set -euo pipefail
-          git fetch origin main --quiet
+          git fetch origin \
+            "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" --quiet
           while IFS=$'\t' read -r report expected; do
             [[ -n "${report}" ]] || continue
-            actual="$(git show "origin/main:${report}" | sha256sum | awk '{print $1}')"
+            actual="$(git show "origin/${TARGET_BRANCH}:${report}" | sha256sum | awk '{print $1}')"
             test "${actual}" = "${expected}"
             echo "verified ${report} (${actual})"
           done < "${RUNNER_TEMP}/release-verification-hashes"
