@@ -47,17 +47,20 @@ class PublicationReportsTests(unittest.TestCase):
         fixtures.git(self.root, "reset", "--hard", self.case.base)
         return record, blobs
 
-    def test_receiver_handles_dispatch_and_keeps_scheduled_recovery(self):
+    def test_receiver_handles_exact_workflow_dispatch_and_keeps_scheduled_recovery(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/publish-release-verification.yml").read_text()
-        self.assertIn("repository_dispatch:", workflow)
-        self.assertIn("types: [release-verification-ready]", workflow)
         self.assertIn("workflow_dispatch:", workflow)
+        self.assertNotIn("repository_dispatch:", workflow)
+        self.assertIn("Alopex report ingest ${{ inputs.run_id", workflow)
+        self.assertIn("${{ inputs.dispatch_id || github.run_id }}", workflow)
         self.assertIn('cron: "*/15 * * * *"', workflow)
         self.assertIn("+refs/heads/report/verify-release-*", workflow)
         self.assertIn("EVENT_RUN_ID", workflow)
         self.assertIn("EVENT_RUN_ATTEMPT", workflow)
         self.assertIn("EVENT_RECORD_KIND", workflow)
-        self.assertIn("repository events must run on docs main", workflow)
+        self.assertIn("EVENT_DISPATCH_ID", workflow)
+        self.assertIn('[[ "${EVENT_DISPATCH_ID}" =~ ^[0-9a-f]{32}$ ]]', workflow)
+        self.assertIn("event-bound imports must use workflow_dispatch on docs main", workflow)
         self.assertIn("--verification-run-id", workflow)
         self.assertIn("report_branch=\"report/verify-release-v", workflow)
         self.assertIn('"${manifest_count}" == 2 || "${manifest_count}" == 4', workflow)
