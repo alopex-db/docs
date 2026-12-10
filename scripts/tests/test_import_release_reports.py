@@ -1,7 +1,9 @@
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -54,6 +56,8 @@ class ReportTests(unittest.TestCase):
             "completed_at": "2026-10-20T00:00:01Z",
             "outcome": "success",
             "failure_stage": None,
+            "suite": "availability",
+            "environment": {"package_source": "crates.io / PyPI", "rust": "1.96", "nim": "nimlang/nim:2.2", "python": "3.11"},
             "steps": [{"name": "install", "status": "success"}],
         }
         self.md = "# リリース確認レポート: v0.8.16\n\n> 総合結果: **✅ 全ステップ成功**\n\n### 1. install ✅\n"
@@ -83,6 +87,16 @@ class ReportTests(unittest.TestCase):
             (self.root / "reports/release-verification/v0.8.16.md").exists()
         )
 
+    def test_exact_source_selection_ignores_other_pending_refs(self):
+        self.publish()
+        other = "refs/remotes/alopex/report/verify-release-v0.8.16-456-1"
+        git(self.root, "update-ref", other, "HEAD")
+        selected = REPORTS.exact_source_ref(self.root, "0.8.16", "123", "1")
+        self.assertEqual(selected, self.ref)
+        self.assertEqual(len(REPORTS.import_ref(self.root, selected)), 2)
+        with self.assertRaisesRegex(SystemExit, "exact source report branch is missing"):
+            REPORTS.exact_source_ref(self.root, "0.8.16", "789", "1")
+
     def test_collision_does_not_overwrite_either_half(self):
         self.publish()
         path = self.root / f"{self.stem}.md"
@@ -103,6 +117,16 @@ class ReportTests(unittest.TestCase):
         self.publish(extra=True)
         with self.assertRaisesRegex(ValueError, "unrelated"):
             REPORTS.import_ref(self.root, self.ref)
+
+    def test_rejects_private_logs_even_on_historical_versions(self):
+        self.payload["steps"][0].update(
+            log_excerpt=["private runner diagnostic"],
+            diagnostics=["private runner diagnostic"],
+        )
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "private diagnostics"):
+            REPORTS.import_ref(self.root, self.ref)
+        self.assertFalse((self.root / f"{self.stem}.json").exists())
 
     def test_rejects_wrong_source_tag(self):
         self.payload["identity"]["commit"] = "a" * 40
@@ -126,6 +150,140 @@ class ReportTests(unittest.TestCase):
         REPORTS.import_ref(self.root, self.ref)
         stored = json.loads((self.root / f"{self.stem}.json").read_text())
         self.assertEqual(stored["outcome"], "incomplete")
+
+    def unresolved_failure(self, version="0.8.16"):
+        self.payload.update(version=version, outcome="failure",
+                            failure_stage="install", suite="scenarios")
+        self.payload["identity"].update(commit="unresolved", tag="unresolved")
+        self.payload["steps"][0]["status"] = "failure"
+        self.md = self.md.replace("v0.8.16", f"v{version}").replace(
+            "✅ 全ステップ成功", "❌ 失敗あり").replace("install ✅", "install ❌")
+        self.stem = f"reports/release-verification/v{version}/run-123-1"
+        self.ref = f"refs/remotes/alopex/report/verify-release-v{version}-123-1"
+        if version == "unknown" or version == "0.8.17":
+            self.public_report(version, "failure")
+
+    def public_report(self, version="0.8.17", outcome="success"):
+        self.payload = {
+            "schema": "alopex-release-verification/v2",
+            "version": version,
+            "started_at": "2026-10-20T00:00:00.123456Z",
+            "completed_at": "2026-10-20T00:00:01.123456Z",
+            "outcome": outcome,
+            "failure_stage": None if outcome == "success" else "workflow orchestration",
+            "environment": {"package_source": "crates.io / PyPI",
+                            "rust": "1.96", "nim": "nimlang/nim:2.2", "python": "3.11"},
+            "identity": {
+                "commit": self.base if outcome == "success" else "unresolved",
+                "tag": f"alopex-py-v{version}" if outcome == "success" else "unresolved",
+                "run_id": "123", "run_attempt": 1,
+                "run_url": "https://github.com/alopex-db/alopex/actions/runs/123",
+                "responsibility": "Stable Delivery / downstream availability",
+            },
+            "suite": "availability",
+            "verifier_commit": self.base,
+            "steps": [{
+                "name": "workflow orchestration", "status": outcome,
+                "description": "A verification workflow step failed or was skipped; see the recorded step outcomes.",
+                "duration_ms": None, "log_excerpt": [], "diagnostics": [],
+            }],
+        }
+        self.md = REPORTS.render_public_pair(self.payload)
+        self.stem = f"reports/release-verification/v{version}/run-123-1"
+        self.ref = f"refs/remotes/alopex/report/verify-release-v{version}-123-1"
+
+    def test_unknown_version_failed_pair_is_immutable_and_not_canonical(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        origin = {"head_sha": self.base,
+                  "head_repository": {"full_name": "alopex-db/alopex"}}
+        with patch.object(REPORTS, "read_run", return_value=origin) as read:
+            paths = REPORTS.import_ref(self.root, self.ref)
+            self.assertEqual(len(paths), 2)
+            self.assertEqual(REPORTS.import_ref(self.root, self.ref), paths)
+            read.assert_called_with("123")
+        self.assertFalse((self.root / "reports/release-verification/vunknown.json").exists())
+
+    def test_known_version_unresolved_failure_does_not_replace_canonical(self):
+        self.unresolved_failure()
+        self.publish()
+        canonical = self.root / "reports/release-verification/v0.8.16.json"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text("prior success")
+        with patch.object(REPORTS, "read_run", return_value={
+            "head_sha": self.base,
+            "head_repository": {"full_name": "alopex-db/alopex"},
+        }):
+            REPORTS.import_ref(self.root, self.ref)
+        self.assertEqual(canonical.read_text(), "prior success")
+
+    def test_unresolved_pair_rejects_wrong_producing_run(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        for origin in ({"head_sha": "a" * 40,
+                        "head_repository": {"full_name": "alopex-db/alopex"}},
+                       {"head_sha": self.base,
+                        "head_repository": {"full_name": "someone/else"}}):
+            with self.subTest(origin=origin), \
+                 patch.object(REPORTS, "read_run", return_value=origin):
+                with self.assertRaisesRegex(ValueError, "producing source run"):
+                    REPORTS.import_ref(self.root, self.ref)
+                self.assertFalse((self.root / f"{self.stem}.json").exists())
+
+    def test_unknown_version_success_is_rejected(self):
+        self.payload["version"] = "unknown"
+        self.md = self.md.replace("v0.8.16", "vunknown")
+        self.stem = "reports/release-verification/vunknown/run-123-1"
+        self.ref = "refs/remotes/alopex/report/verify-release-vunknown-123-1"
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "unknown release version"):
+            REPORTS.import_ref(self.root, self.ref)
+
+    def test_public_pair_accepts_typed_outcomes(self):
+        for outcome in ("success", "failure", "incomplete"):
+            with self.subTest(outcome=outcome):
+                self.public_report(outcome=outcome)
+                REPORTS.validate(self.payload, self.md.encode(), "0.8.17", "123", "1",
+                                 allow_unresolved=True)
+
+    def test_public_pair_rejects_private_fields_and_markdown(self):
+        for layer in ("report", "environment", "identity", "step", "description",
+                      "log_excerpt", "diagnostics", "markdown"):
+            with self.subTest(layer=layer):
+                self.public_report(outcome="failure")
+                payload = copy.deepcopy(self.payload)
+                md = self.md.encode()
+                private = "/private/operator/run.log"
+                if layer == "report":
+                    payload["private_path"] = private
+                elif layer == "environment":
+                    payload["environment"]["private_path"] = private
+                elif layer == "identity":
+                    payload["identity"]["private_path"] = private
+                elif layer == "step":
+                    payload["steps"][0]["private_path"] = private
+                elif layer == "description":
+                    payload["steps"][0]["description"] = private
+                elif layer in ("log_excerpt", "diagnostics"):
+                    payload["steps"][0][layer] = [private]
+                else:
+                    md += ("\n" + private).encode()
+                with self.assertRaises(ValueError):
+                    REPORTS.validate(payload, md, "0.8.17", "123", "1",
+                                     allow_unresolved=True)
+
+    def test_unknown_version_dispatch_filter_selects_failed_pair(self):
+        self.unresolved_failure("unknown")
+        self.publish()
+        manifest = self.root / "manifest.txt"
+        with patch.object(REPORTS, "read_run", return_value={
+            "head_sha": self.base,
+            "head_repository": {"full_name": "alopex-db/alopex"},
+        }), patch.object(sys, "argv", ["import-release-reports.py", "--repo",
+                                     str(self.root), "--version", "unknown",
+                                     "--manifest", str(manifest)]):
+            REPORTS.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), 2)
 
     def full_scenarios(self):
         names = [

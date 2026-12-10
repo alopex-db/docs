@@ -1,7 +1,9 @@
 import json
 import subprocess
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 import test_import_release_reports as fixtures
 
@@ -45,6 +47,28 @@ class PublicationReportsTests(unittest.TestCase):
         fixtures.git(self.root, "reset", "--hard", self.case.base)
         return record, blobs
 
+    def test_receiver_handles_dispatch_and_keeps_scheduled_recovery(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/publish-release-verification.yml").read_text()
+        self.assertIn("repository_dispatch:", workflow)
+        self.assertIn("types: [release-verification-ready]", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn('cron: "*/15 * * * *"', workflow)
+        self.assertIn("+refs/heads/report/verify-release-*", workflow)
+        self.assertIn("EVENT_RUN_ID", workflow)
+        self.assertIn("EVENT_RUN_ATTEMPT", workflow)
+        self.assertIn("EVENT_RECORD_KIND", workflow)
+        self.assertIn("repository events must run on docs main", workflow)
+        self.assertIn("--verification-run-id", workflow)
+        self.assertIn("report_branch=\"report/verify-release-v", workflow)
+        self.assertIn('"${manifest_count}" == 2 || "${manifest_count}" == 4', workflow)
+        self.assertIn("REQUESTED_VERSION", workflow)
+        self.assertIn("ref: ${{ github.ref }}", workflow)
+        self.assertIn('"fix/431-report-failure-ingest"', workflow)
+        self.assertIn('"HEAD:refs/heads/${TARGET_BRANCH}"', workflow)
+        self.assertIn('"refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"', workflow)
+        self.assertIn('"origin/${TARGET_BRANCH}:${report}"', workflow)
+        self.assertIn("failure-only branch inputs cannot target docs main", workflow)
+
     def test_import_keeps_successful_original_and_failure_separate_on_retry(self):
         record, blobs = self.publish()
         for _ in range(2):
@@ -67,14 +91,83 @@ class PublicationReportsTests(unittest.TestCase):
         self.assertEqual({str(p.relative_to(self.root)): p.read_bytes() for p in paths}, blobs)
         self.assertIsNone(record["verification"])
 
-    def test_original_collision_prevents_all_new_writes(self):
-        record, _ = self.publish()
+    def test_version_dispatch_selects_publication_failure_branch(self):
+        record, blobs = self.publish(original=False, version="0.8.16")
+        manifest = self.root / "manifest.txt"
+        with patch.object(sys, "argv", ["import-release-reports.py", "--repo",
+                                        str(self.root), "--version", "0.8.16",
+                                        "--manifest", str(manifest)]):
+            receiver.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), len(blobs))
+        self.assertEqual(
+            {str(path.relative_to(self.root)): path.read_bytes() for path in
+             (self.root / contract.stem(record)).parent.glob("*-publication-failure.*")},
+            {path: data for path, data in blobs.items() if "publication-failure" in path},
+        )
+
+    def test_branch_e2e_imports_only_the_exact_failure_run_and_attempt(self):
+        record, blobs = self.publish(original=True)
+        wrong = "refs/remotes/alopex/report/verify-release-failure-v0.8.16-123-9"
+        fixtures.git(self.root, "update-ref", wrong, self.ref)
+        manifest = self.root / "branch-manifest.txt"
+        with patch.object(sys, "argv", [
+            "import-release-reports.py", "--repo", str(self.root),
+            "--version", "0.8.16", "--failure-run-id", "123",
+            "--failure-attempt", "2", "--manifest", str(manifest),
+        ]):
+            receiver.main()
+        self.assertEqual(len(manifest.read_text().splitlines()), 4)
+        self.assertEqual(
+            {str(path.relative_to(self.root)): path.read_bytes() for path in
+             (self.root / contract.stem(record)).parent.glob("run-123-1.*")},
+            {path: data for path, data in blobs.items() if "-publication-failure." not in path},
+        )
+        self.assertFalse((self.root / "reports/release-verification/v0.8.16.json").exists())
+
+    def test_original_collision_keeps_existing_bytes_and_ingests_failure_snapshot(self):
+        record, blobs = self.publish()
         path = self.root / (contract.original_stem(record) + ".json")
         path.parent.mkdir(parents=True)
         path.write_text("older immutable bytes")
+        receiver.import_ref(self.root, self.ref)
+        self.assertEqual(path.read_text(), "older immutable bytes")
+        snapshot = contract.original_snapshot_stem(record)
+        self.assertEqual(
+            (self.root / (snapshot + ".json")).read_bytes(),
+            blobs[contract.original_stem(record) + ".json"],
+        )
+        self.assertTrue((self.root / (contract.stem(record) + ".json")).exists())
+
+    def test_different_existing_original_is_preserved_with_exact_incoming_snapshot(self):
+        record, blobs = self.publish()
+        original = contract.original_stem(record)
+        # Existing docs main bytes represent the same run but a distinct retained
+        # rendering. They remain immutable while the event's exact pair is kept.
+        (self.root / original).parent.mkdir(parents=True)
+        (self.root / (original + ".json")).write_bytes(b"existing historical JSON")
+        (self.root / (original + ".md")).write_bytes(b"existing historical Markdown")
+        snapshot = contract.original_snapshot_stem(record)
+        for _ in range(2):
+            paths = receiver.import_ref(self.root, self.ref)
+            self.assertEqual(len(paths), 4)
+        self.assertEqual((self.root / (original + ".json")).read_bytes(), b"existing historical JSON")
+        self.assertEqual((self.root / (original + ".md")).read_bytes(), b"existing historical Markdown")
+        self.assertEqual((self.root / (snapshot + ".json")).read_bytes(), blobs[original + ".json"])
+        self.assertEqual((self.root / (snapshot + ".md")).read_bytes(), blobs[original + ".md"])
+        failure_md = (self.root / (contract.stem(record) + ".md")).read_text()
+        self.assertIn(snapshot, failure_md)
+
+    def test_snapshot_collision_prevents_partial_failure_record_writes(self):
+        record, _ = self.publish()
+        original = contract.original_stem(record)
+        (self.root / original).parent.mkdir(parents=True)
+        (self.root / (original + ".json")).write_bytes(b"existing historical JSON")
+        (self.root / (original + ".md")).write_bytes(b"existing historical Markdown")
+        snapshot = contract.original_snapshot_stem(record)
+        (self.root / (snapshot + ".json")).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / (snapshot + ".json")).write_bytes(b"different snapshot")
         with self.assertRaisesRegex(ValueError, "collision"):
             receiver.import_ref(self.root, self.ref)
-        self.assertEqual(path.read_text(), "older immutable bytes")
         self.assertFalse((self.root / (contract.stem(record) + ".json")).exists())
 
     def test_original_tampering_is_rejected(self):
