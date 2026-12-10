@@ -87,6 +87,16 @@ class ReportTests(unittest.TestCase):
             (self.root / "reports/release-verification/v0.8.16.md").exists()
         )
 
+    def test_exact_source_selection_ignores_other_pending_refs(self):
+        self.publish()
+        other = "refs/remotes/alopex/report/verify-release-v0.8.16-456-1"
+        git(self.root, "update-ref", other, "HEAD")
+        selected = REPORTS.exact_source_ref(self.root, "0.8.16", "123", "1")
+        self.assertEqual(selected, self.ref)
+        self.assertEqual(len(REPORTS.import_ref(self.root, selected)), 2)
+        with self.assertRaisesRegex(SystemExit, "exact source report branch is missing"):
+            REPORTS.exact_source_ref(self.root, "0.8.16", "789", "1")
+
     def test_collision_does_not_overwrite_either_half(self):
         self.publish()
         path = self.root / f"{self.stem}.md"

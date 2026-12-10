@@ -46,10 +46,27 @@ jobs:
           REQUESTED_VERSION: ${{ github.event.inputs.version || github.event.client_payload.version || '' }}
           FAILURE_RUN_ID: ${{ github.event.inputs.failure_run_id || '' }}
           FAILURE_ATTEMPT: ${{ github.event.inputs.failure_attempt || '' }}
+          EVENT_RUN_ID: ${{ github.event.client_payload.run_id || '' }}
+          EVENT_RUN_ATTEMPT: ${{ github.event.client_payload.run_attempt || '' }}
+          EVENT_RECORD_KIND: ${{ github.event.client_payload.record_kind || '' }}
         shell: bash
         run: |
           set -euo pipefail
           target_branch="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]]; then
+            [[ "${GITHUB_REF}" == "refs/heads/main" ]] || {
+              echo "repository events must run on docs main" >&2; exit 1;
+            }
+            [[ "${REQUESTED_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+|unknown)$ ]] || {
+              echo "repository event requires an exact report version" >&2; exit 1;
+            }
+            [[ "${EVENT_RUN_ID}" =~ ^[1-9][0-9]*$ && "${EVENT_RUN_ATTEMPT}" =~ ^[1-9][0-9]*$ ]] || {
+              echo "repository event requires exact source run identity" >&2; exit 1;
+            }
+            [[ "${EVENT_RECORD_KIND}" == "verification" || "${EVENT_RECORD_KIND}" == "publication_failure" ]] || {
+              echo "repository event has unsupported record kind" >&2; exit 1;
+            }
+          fi
           if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             [[ -z "${FAILURE_RUN_ID}" && -z "${FAILURE_ATTEMPT}" ]] || {
               echo "failure-only branch inputs cannot target docs main" >&2
@@ -77,10 +94,17 @@ jobs:
           echo "target_branch=${target_branch}" >> "${GITHUB_OUTPUT}"
           git remote add alopex https://github.com/alopex-db/alopex.git
 
-          # Branch recovery imports only the exact retained failure branch;
-          # production events retain the existing all-pending import route.
+          # Event-driven publication imports exactly one immutable source branch.
           if [[ -n "${FAILURE_RUN_ID}" ]]; then
             failure_branch="report/verify-release-failure-v${REQUESTED_VERSION}-${FAILURE_RUN_ID}-${FAILURE_ATTEMPT}"
+            git fetch --force --quiet alopex \
+              "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" && "${EVENT_RECORD_KIND}" == "verification" ]]; then
+            report_branch="report/verify-release-v${REQUESTED_VERSION}-${EVENT_RUN_ID}-${EVENT_RUN_ATTEMPT}"
+            git fetch --force --quiet alopex \
+              "+refs/heads/${report_branch}:refs/remotes/alopex/${report_branch}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]]; then
+            failure_branch="report/verify-release-failure-v${REQUESTED_VERSION}-${EVENT_RUN_ID}-${EVENT_RUN_ATTEMPT}"
             git fetch --force --quiet alopex \
               "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
           else
@@ -95,11 +119,24 @@ jobs:
           if [[ -n "${FAILURE_RUN_ID}" ]]; then
             import_args+=(--failure-run-id "${FAILURE_RUN_ID}" \
               --failure-attempt "${FAILURE_ATTEMPT}")
+          elif [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" && "${EVENT_RECORD_KIND}" == "verification" ]]; then
+            import_args+=(--verification-run-id "${EVENT_RUN_ID}" \
+              --verification-attempt "${EVENT_RUN_ATTEMPT}")
+          elif [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]]; then
+            import_args+=(--failure-run-id "${EVENT_RUN_ID}" \
+              --failure-attempt "${EVENT_RUN_ATTEMPT}")
           fi
           python3 scripts/import-release-reports.py "${import_args[@]}"
-          if [[ -n "${FAILURE_RUN_ID}" ]]; then
+          if [[ -n "${FAILURE_RUN_ID}" || ( "${GITHUB_EVENT_NAME}" == "repository_dispatch" && "${EVENT_RECORD_KIND}" == "publication_failure" ) ]]; then
             [[ "$(wc -l < "${RUNNER_TEMP}/release-verification-hashes" | tr -d ' ')" == 4 ]] || {
               echo "exact recovery bundle must contain four public files" >&2
+              exit 1
+            }
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" && "${EVENT_RECORD_KIND}" == "verification" ]]; then
+            manifest_count="$(wc -l < "${RUNNER_TEMP}/release-verification-hashes" | tr -d ' ')"
+            [[ "${manifest_count}" == 2 || "${manifest_count}" == 4 ]] || {
+              echo "exact verification event must contain one report pair and at most one canonical pair" >&2
               exit 1
             }
           fi
