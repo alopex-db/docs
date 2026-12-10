@@ -1,4 +1,6 @@
 name: Publish release verification report
+run-name: >-
+  Alopex report ingest ${{ inputs.run_id || inputs.failure_run_id || 'manual' }}-${{ inputs.run_attempt || inputs.failure_attempt || 'manual' }}-${{ inputs.dispatch_id || github.run_id }}
 
 on:
   workflow_dispatch:
@@ -28,6 +30,11 @@ on:
         type: string
       record_kind:
         description: "Event-bound report kind: verification or publication_failure"
+        required: false
+        default: ""
+        type: string
+      dispatch_id:
+        description: "Unique correlation ID supplied by the Alopex publisher"
         required: false
         default: ""
         type: string
@@ -62,6 +69,7 @@ jobs:
           EVENT_RUN_ID: ${{ github.event.inputs.run_id || '' }}
           EVENT_RUN_ATTEMPT: ${{ github.event.inputs.run_attempt || '' }}
           EVENT_RECORD_KIND: ${{ github.event.inputs.record_kind || '' }}
+          EVENT_DISPATCH_ID: ${{ github.event.inputs.dispatch_id || '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -79,6 +87,12 @@ jobs:
             [[ "${EVENT_RECORD_KIND}" == "verification" || "${EVENT_RECORD_KIND}" == "publication_failure" ]] || {
               echo "event-bound import has unsupported record kind" >&2; exit 1;
             }
+            [[ "${EVENT_DISPATCH_ID}" =~ ^[0-9a-f]{32}$ ]] || {
+              echo "event-bound import requires a dispatch correlation ID" >&2; exit 1;
+            }
+          elif [[ -n "${EVENT_DISPATCH_ID}" && -z "${FAILURE_RUN_ID}" ]]; then
+            echo "dispatch correlation ID requires an exact source run identity" >&2
+            exit 1
           fi
           if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             [[ -z "${FAILURE_RUN_ID}" && -z "${FAILURE_ATTEMPT}" ]] || {
@@ -100,6 +114,10 @@ jobs:
             }
             [[ "${FAILURE_RUN_ID}" =~ ^[1-9][0-9]*$ && "${FAILURE_ATTEMPT}" =~ ^[1-9][0-9]*$ ]] || {
               echo "branch recovery requires an exact failure run and attempt" >&2
+              exit 1
+            }
+            [[ "${EVENT_DISPATCH_ID}" =~ ^[0-9a-f]{32}$ ]] || {
+              echo "branch recovery requires a dispatch correlation ID" >&2
               exit 1
             }
           fi
