@@ -361,15 +361,27 @@ def import_failure(repo, ref, match):
             tag = git(repo, "rev-parse", f"refs/remotes/alopex/tags/alopex-py-v{version}^{{commit}}").decode().strip()
             if tag != payload["identity"]["commit"]:
                 raise ValueError("original verification differs from public tag")
-    # Check every collision first, including both original files. Failure evidence
-    # never updates the canonical scenario pair or changes an original outcome.
+    # Keep the source event's exact bytes even when a historical copy already
+    # occupies the run-id path. Never overwrite that immutable copy; retain the
+    # incoming pair beside the failure record under its publication attempt.
+    destinations = {path: path for path in paths}
+    if original:
+        original_paths = {original + ".json", original + ".md"}
+        collision = any(
+            (repo / path).exists() and (repo / path).read_bytes() != blobs[path]
+            for path in original_paths
+        )
+        if collision:
+            snapshot = publication.original_snapshot_stem(record)
+            destinations.update({path: snapshot + path[len(original):] for path in original_paths})
+    # Preflight all canonical and fallback paths before writing any evidence.
     for path, data in blobs.items():
-        target = repo / path
+        target = repo / destinations[path]
         if target.is_symlink() or (target.exists() and target.read_bytes() != data):
-            raise ValueError(f"immutable publication collision: {path}")
+            raise ValueError(f"immutable publication collision: {destinations[path]}")
     for path, data in blobs.items():
-        put_immutable(repo / path, data)
-    return [repo / path for path in sorted(paths)]
+        put_immutable(repo / destinations[path], data)
+    return [repo / destinations[path] for path in sorted(paths)]
 
 
 def import_ref(repo, ref):

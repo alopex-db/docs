@@ -117,14 +117,50 @@ class PublicationReportsTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "reports/release-verification/v0.8.16.json").exists())
 
-    def test_original_collision_prevents_all_new_writes(self):
-        record, _ = self.publish()
+    def test_original_collision_keeps_existing_bytes_and_ingests_failure_snapshot(self):
+        record, blobs = self.publish()
         path = self.root / (contract.original_stem(record) + ".json")
         path.parent.mkdir(parents=True)
         path.write_text("older immutable bytes")
+        receiver.import_ref(self.root, self.ref)
+        self.assertEqual(path.read_text(), "older immutable bytes")
+        snapshot = contract.original_snapshot_stem(record)
+        self.assertEqual(
+            (self.root / (snapshot + ".json")).read_bytes(),
+            blobs[contract.original_stem(record) + ".json"],
+        )
+        self.assertTrue((self.root / (contract.stem(record) + ".json")).exists())
+
+    def test_different_existing_original_is_preserved_with_exact_incoming_snapshot(self):
+        record, blobs = self.publish()
+        original = contract.original_stem(record)
+        # Existing docs main bytes represent the same run but a distinct retained
+        # rendering. They remain immutable while the event's exact pair is kept.
+        (self.root / original).parent.mkdir(parents=True)
+        (self.root / (original + ".json")).write_bytes(b"existing historical JSON")
+        (self.root / (original + ".md")).write_bytes(b"existing historical Markdown")
+        snapshot = contract.original_snapshot_stem(record)
+        for _ in range(2):
+            paths = receiver.import_ref(self.root, self.ref)
+            self.assertEqual(len(paths), 4)
+        self.assertEqual((self.root / (original + ".json")).read_bytes(), b"existing historical JSON")
+        self.assertEqual((self.root / (original + ".md")).read_bytes(), b"existing historical Markdown")
+        self.assertEqual((self.root / (snapshot + ".json")).read_bytes(), blobs[original + ".json"])
+        self.assertEqual((self.root / (snapshot + ".md")).read_bytes(), blobs[original + ".md"])
+        failure_md = (self.root / (contract.stem(record) + ".md")).read_text()
+        self.assertIn(snapshot, failure_md)
+
+    def test_snapshot_collision_prevents_partial_failure_record_writes(self):
+        record, _ = self.publish()
+        original = contract.original_stem(record)
+        (self.root / original).parent.mkdir(parents=True)
+        (self.root / (original + ".json")).write_bytes(b"existing historical JSON")
+        (self.root / (original + ".md")).write_bytes(b"existing historical Markdown")
+        snapshot = contract.original_snapshot_stem(record)
+        (self.root / (snapshot + ".json")).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / (snapshot + ".json")).write_bytes(b"different snapshot")
         with self.assertRaisesRegex(ValueError, "collision"):
             receiver.import_ref(self.root, self.ref)
-        self.assertEqual(path.read_text(), "older immutable bytes")
         self.assertFalse((self.root / (contract.stem(record) + ".json")).exists())
 
     def test_original_tampering_is_rejected(self):
