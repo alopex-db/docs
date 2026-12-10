@@ -24,3 +24,4 @@ Alopex DB 本体と Skulk は**独立したリポジトリ・独立したバー�
 ## Performance Reports
 
 - [Alopex v0.8.16 性能比較](reports/alopex-v0.8.16-performance.md): 公開Python wheelとPolars・SQLite・PostgreSQL・DataFusion・hnswlib・Faissの再測定、相対値と検索精度。
+- [Alopex v0.8.16 JQaRA 全文書ベクトル検索](reports/alopex-v0.8.16-jqara-vector-search.md): JQaRA の全文書 144,372 件で、Alopex DB・pgvector・sqlite-vec のベクトル検索の待ち時間、nDCG@10、索引の構築時間を比べた結果と再現スクリプト。
