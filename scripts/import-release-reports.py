@@ -54,6 +54,14 @@ PUBLIC_STEP_DIGESTS = {
     "Core latest after Python publication": "66de22e7e3e70d832770cf2cae3ed830811bf30b3502ad5b7e54f2846cfebdc6",
     "workflow orchestration": "c3767642bc65137beb40961c952b79c1dc01f517091542fab49ef7fb775b6536",
 }
+# Current public verifier metadata, including native execution.
+CURRENT_NATIVE_STEP_DIGESTS = {
+    '公開パッケージの隔離インストール': 'bf793cc087d0988fd45f093742e6a631a2c603711a25018cb4a13fe3bafbcbb4',
+    'v0.7 機能デモ: demo_dataframe_p3.py': '814187102e0ecd31a74b92331c4ab94b1526f2ef84edd275eee02ee7722e82d2',
+    'v{version} Embedded API 全シナリオ': 'dd073785a9d70c41b5da07e99ca9f5f03367f92ad8a51e00e4f88598cd96274a',
+    'v{version} public vector scenario': '4434ced57cf6b560daf0616bee26db791643300d7f96c1480acfc3c815498b14',
+}
+
 REPORT_FIELDS = {"schema", "version", "started_at", "completed_at", "outcome",
                  "failure_stage", "environment", "identity", "suite",
                  "verifier_commit", "steps"}
@@ -116,8 +124,8 @@ def strict_public_pair(payload, markdown, version):
         normalized = description.replace(f"v{version}", "v{version}") if version != "unknown" else description
         expected = (LEGACY_0816_STEP_DIGESTS.get(template) if legacy_0816 else None)
         expected = expected or PUBLIC_STEP_DIGESTS.get(template)
-        if (expected is None or ("{version}" in template and version == "unknown")
-                or hashlib.sha256(normalized.encode()).hexdigest() != expected):
+        if ((expected is None and template not in CURRENT_NATIVE_STEP_DIGESTS) or ("{version}" in template and version == "unknown")
+                or hashlib.sha256(normalized.encode()).hexdigest() not in {expected, CURRENT_NATIVE_STEP_DIGESTS.get(template)}):
             raise ValueError("invalid public report metadata")
         duration = step["duration_ms"]
         if (duration is not None and (type(duration) is not int or not 0 <= duration <= 604800000)):
