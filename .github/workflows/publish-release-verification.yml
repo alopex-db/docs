@@ -128,16 +128,34 @@ jobs:
           # Event-driven publication imports exactly one immutable source branch.
           if [[ -n "${FAILURE_RUN_ID}" ]]; then
             failure_branch="report/verify-release-failure-v${REQUESTED_VERSION}-${FAILURE_RUN_ID}-${FAILURE_ATTEMPT}"
-            git fetch --force --quiet alopex \
-              "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+            public_status=0
+            git ls-remote --exit-code --heads alopex "${failure_branch}-public-*" >/dev/null || public_status=$?
+            if [[ "${public_status}" == 0 ]]; then
+              git fetch --force --quiet alopex \
+                "+refs/heads/${failure_branch}-public-*:refs/remotes/alopex/${failure_branch}-public-*"
+            elif [[ "${public_status}" == 2 ]]; then
+              git fetch --force --quiet alopex \
+                "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+            else
+              echo "cannot resolve exact recovery source" >&2; exit 1
+            fi
           elif [[ -n "${EVENT_RUN_ID}" && "${EVENT_RECORD_KIND}" == "verification" ]]; then
             report_branch="report/verify-release-v${REQUESTED_VERSION}-${EVENT_RUN_ID}-${EVENT_RUN_ATTEMPT}"
             git fetch --force --quiet alopex \
               "+refs/heads/${report_branch}:refs/remotes/alopex/${report_branch}"
           elif [[ -n "${EVENT_RUN_ID}" ]]; then
             failure_branch="report/verify-release-failure-v${REQUESTED_VERSION}-${EVENT_RUN_ID}-${EVENT_RUN_ATTEMPT}"
-            git fetch --force --quiet alopex \
-              "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+            public_status=0
+            git ls-remote --exit-code --heads alopex "${failure_branch}-public-*" >/dev/null || public_status=$?
+            if [[ "${public_status}" == 0 ]]; then
+              git fetch --force --quiet alopex \
+                "+refs/heads/${failure_branch}-public-*:refs/remotes/alopex/${failure_branch}-public-*"
+            elif [[ "${public_status}" == 2 ]]; then
+              git fetch --force --quiet alopex \
+                "+refs/heads/${failure_branch}:refs/remotes/alopex/${failure_branch}"
+            else
+              echo "cannot resolve exact recovery source" >&2; exit 1
+            fi
           else
             git fetch --force --quiet alopex \
               '+refs/heads/report/verify-release-*:refs/remotes/alopex/report/verify-release-*'

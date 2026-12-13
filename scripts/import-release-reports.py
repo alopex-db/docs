@@ -23,6 +23,8 @@ publication = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(publication)
 FAILURE_BRANCH = re.compile(r"^report/verify-release-failure-v([0-9]+\.[0-9]+\.[0-9]+|unknown)-([1-9][0-9]*)-([1-9][0-9]*)$")
 
+PUBLIC_FAILURE_BRANCH = re.compile(r"^report/verify-release-failure-v([0-9]+\.[0-9]+\.[0-9]+|unknown)-([1-9][0-9]*)-([1-9][0-9]*)-public-([0-9a-f]{64})$")
+
 BRANCH = re.compile(r"^report/verify-release-v(\d+\.\d+\.\d+|unknown)-(\d+)-(\d+)$")
 MARKERS = {
     "success": "✅ 全ステップ成功",
@@ -334,8 +336,8 @@ def put_immutable(path, content):
     path.write_bytes(content)
 
 
-def import_failure(repo, ref, match):
-    version, run_id, attempt = match.groups()
+def import_failure(repo, ref, match, projection=False):
+    version, run_id, attempt = match.groups()[:3]
     stem = f"reports/release-verification/v{version}/run-{run_id}-{attempt}-publication-failure"
 
     def read(path):
@@ -358,6 +360,8 @@ def import_failure(repo, ref, match):
         raise ValueError("publication commit changes unrelated or missing paths")
     blobs = {path: read(path) for path in paths}
     publication.verify_bundle(record, blobs)
+    if projection and publication.bundle_digest(blobs) != match.group(4):
+        raise ValueError("public projection ref digest mismatch")
     validate_source_run(repo, ref, {
         "verifier_commit": record["publisher_commit"], "identity": {"run_id": run_id},
     })
@@ -373,6 +377,10 @@ def import_failure(repo, ref, match):
     # occupies the run-id path. Never overwrite that immutable copy; retain the
     # incoming pair beside the failure record under its publication attempt.
     destinations = {path: path for path in paths}
+    if projection:
+        target = publication.projection_failure_stem(record, match.group(4))
+        for ext in ("json", "md"):
+            destinations[stem + "." + ext] = target + "." + ext
     if original:
         original_paths = {original + ".json", original + ".md"}
         collision = any(
@@ -394,6 +402,9 @@ def import_failure(repo, ref, match):
 
 def import_ref(repo, ref):
     branch = ref.removeprefix("refs/remotes/alopex/")
+    public_failure = PUBLIC_FAILURE_BRANCH.fullmatch(branch)
+    if public_failure:
+        return import_failure(repo, ref, public_failure, projection=True)
     failure = FAILURE_BRANCH.fullmatch(branch)
     if failure:
         return import_failure(repo, ref, failure)
@@ -481,7 +492,14 @@ def exact_source_ref(repo, version, run_id, attempt, failure=False):
     prefix = "report/verify-release-failure" if failure else "report/verify-release"
     branch = f"{prefix}-v{version}-{run_id}-{attempt}"
     ref = f"refs/remotes/alopex/{branch}"
-    refs = git(repo, "for-each-ref", "--format=%(refname)", ref).decode().splitlines()
+    refs = git(repo, "for-each-ref", "--format=%(refname)", ref + "*" if failure else ref).decode().splitlines()
+    if failure:
+        public_refs = [r for r in refs if r.startswith(ref + "-public-")
+                       and PUBLIC_FAILURE_BRANCH.fullmatch(r.removeprefix("refs/remotes/alopex/"))]
+        if len(public_refs) > 1:
+            raise ValueError("ambiguous public recovery projections")
+        if public_refs:
+            return public_refs[0]
     if ref not in refs:
         raise SystemExit("exact source report branch is missing")
     return ref
@@ -532,8 +550,30 @@ def main():
             .decode()
             .splitlines()
         )
+    # A complete projection owns this exact event; do not import its private
+    # historical source refs again during the scheduled recovery scan.
+    projections = {}
+    for ref in refs:
+        match = PUBLIC_FAILURE_BRANCH.fullmatch(ref.removeprefix("refs/remotes/alopex/"))
+        if match:
+            identity = match.groups()[:3]
+            if identity in projections:
+                raise ValueError("ambiguous public recovery projections")
+            projections[identity] = ref
+    superseded = set(projections)
+    for identity, ref in projections.items():
+        version, run_id, attempt = identity
+        path = f"reports/release-verification/v{version}/run-{run_id}-{attempt}-publication-failure.json"
+        record = json.loads(git(args.repo, "show", f"{ref}:{path}"))
+        publication.validate(record)
+        if record.get("verification"):
+            superseded.add((version, run_id, str(record["verification"]["producing_attempt"])))
     paths = set()
     for ref in refs:
+        branch = ref.removeprefix("refs/remotes/alopex/")
+        legacy = FAILURE_BRANCH.fullmatch(branch) or BRANCH.fullmatch(branch)
+        if legacy and legacy.groups() in superseded:
+            continue
         paths.update(import_ref(args.repo, ref))
     args.manifest.write_text(
         "".join(
