@@ -1,9 +1,9 @@
 # ストレージ層の境界設計 (Storage Layer Boundaries)
 
-> Status: **Draft r2 (設計提案)** / 2026-12-15
+> Status: **Draft r3 (設計提案)** / 2026-12-15
 > 対象: alopex-core / alopex-sql / alopex-embedded / alopex-server / alopex-py（Alopex DB v0.9.0）
 > 起点: [alopex#920](https://github.com/alopex-db/alopex/issues/920)（読み書き経路と用途別ストレージ配置の最適化）と[そのレビュー](https://github.com/alopex-db/alopex/issues/920#issuecomment-7719794003)
-> 改訂: r1 に対する[設計レビュー](https://github.com/alopex-db/docs/pull/60)の 17 件を原因ごとにまとめ、確定点・保持・単一ファイルの正本の 3 点を決め直した（§3、§11.2）
+> 改訂: r2 は r1 に対する[設計レビュー](https://github.com/alopex-db/docs/pull/60)の 17 件を原因ごとにまとめ、確定点・保持・単一ファイルの正本の 3 点を決め直した（§3、§11.2）。r3 は r2 の再レビュー 12 件を受け、ファイルの状態分類、物理版と論理履歴の分離、保持者ごとの解除権限と境界での証拠の受け渡しを決め直した（§3.4、§11.3）
 > 関連: [alopex-db-design-spec.md §3.1 / §3.2](../concepts/alopex-db-design-spec.md),
 > [file-format-comparison.md「Alopex 単一最終ファイル方針」](../tech/file-format-comparison.md),
 > [単一 `.alopex` ファイルへの収束（v0.8.8）](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/docs/single-file-convergence.md),
@@ -26,6 +26,14 @@ r1 のレビューで判明した欠陥は、個々の節の書き漏らしで�
 | 確定点が 2 つある | L1 の版記録と L2 の commit が、それぞれ可視性を決めていた | 論理的な変更の確定点は L2 の commit 記録だけ。L1 の版記録は論理内容を変えない物理変更だけを確定する（§3.1） |
 | 保持の契約がない | 削除マーカーや旧データの回収を、読み手の時刻と出力レベルだけで判断していた | 回収してよい下限を、保持者の登録による契約として L2 が一か所で決める（§3.2） |
 | 単一ファイルの正本が決まらない | 運転中・収束後・クラッシュ時で正本を表で並べただけだった | 正本は版記録の通番から一意に決まり、WAL と旧状態の退役順序を固定する（§3.3） |
+
+r2 の再レビューでは、3 つの決定を個別の手順として書いたために、同じ観測を層ごとに別の意味で扱う箇所が残った。r3 では次の 3 点を、手順ではなく層をまたぐ規則として決め直した。
+
+| 残った原因 | r2 の状態 | r3 の決定 |
+|---|---|---|
+| ファイルの状態を 1 つの分類で決めていない | 「版にないファイル」を、リカバリと回収がそれぞれ別の基準で扱った | ファイルの状態を 5 つに分類する関数を L1 に 1 つだけ置き、リカバリと回収が同じ分類を使う（§5.5.1） |
+| 物理版と論理履歴を同じ通番で表した | edit_seq だけで正本と再生すべき末尾を決めようとした | 物理状態の通番 `phys_seq` と論理履歴の位置 `commit_lsn` を分け、基底を選んでから同じ履歴の末尾を必ず再生する（§3.3、§5.7） |
+| 保持の解除と証拠の受け渡しを保持者ごとに決めていない | 下限の計算は共通にしたが、何を保持し誰が解除できるかが一律だった | 保持者の種別ごとに、保持するもの・解除できる者・解除に必要な証拠を決め、境界での証拠と許可の表を置く（§3.2、§3.4） |
 
 ## 1. 現状 (As-Is) — 事実
 
@@ -61,9 +69,10 @@ r1 のレビューで判明した欠陥は、個々の節の書き漏らしで�
 | **読み手は組で固定する** | 読み手は読み取り時刻・MemTable・版・スキーマを一つの操作でまとめて取得し、最後の利用者まで保持する |
 | **失敗はデータ欠落にしない** | 読めないファイル、書けない記録、状態が不明な同期は、成功扱いで続行せずエラーにする。再試行できる失敗は競合として返す |
 | **下位は上位に依存しない** | 依存は上位から下位への一方向。上位から下位へは要求と数値（下限、ヒント）だけを渡す |
+| **消すのは持ち主の同意の後** | ファイル、WAL、旧版、差分は、「まだ要る」と表明する持ち主がすべて外れたときだけ消す。リカバリは再生の後にだけ消す（§3.4） |
 | **最適化はレイヤーの内側** | 用途別の配置やキャッシュは、そのデータを所有するレイヤーの内側で行い、外向きの契約は変えない |
 
-## 3. 中心となる 3 つの決定
+## 3. 中心となる決定
 
 ### 3.1 確定点を 1 つにする
 
@@ -76,41 +85,108 @@ r1 のレビューで判明した欠陥は、個々の節の書き漏らしで�
 
 この分け方から次が導かれる。
 
-- **論理変更に属するファイルは、commit 記録が確定するまで版に入らない。** 一括投入の整列済み SSTable、列セグメント、overflow は、一時名で書いて同期し、最終名へ公開しておく（版にないので見えない）。commit 記録は `FileIngest`（ファイル番号、種類、キー範囲）を含み、L1 への版の導入は commit 記録の同期後に commit パイプラインの中で行う（§5.3、§6.1）。commit 記録がなければ、そのファイルは孤立物として回収される。
+- **論理変更に属するファイルは、commit 記録が確定するまで版に入らない。** 一括投入の整列済み SSTable、列セグメント、overflow は、一時名で書いて同期し、最終名へ公開しておく（版にないので見えない）。commit 記録は `FileIngest`（ファイル番号、種類、キー範囲）を含み、L1 への版の導入は commit 記録の同期後に commit パイプラインの中で行う（§5.3、§6.1）。commit 記録に参照されたファイルは、版に導入されるまで「確定済み・導入待ち」として保護され、commit 記録に参照されないものだけが孤立物になる（§5.5.1 のファイル状態分類）。
+- **論理変更の差分は、commit 記録と同じ確定点で論理差分ログに残る。** Changefeed（#507 / #508）が再生する差分は WAL から後で作るのではなく、上位レイヤーが commit 要求に添え、L2 が commit 記録と同じ確定点で KV の論理差分ログに書く。WAL を退役しても差分の履歴は失われない（§6.5）。
 - **スキーマ世代の検証と commit は同じ直列化点で行う。** 世代を KV のキーとして持ち、DML が依存した表の世代キーを読み取り集合に入れる。DDL は世代キーを書く。通常の書き込み競合の検出がそのまま世代の不一致を検出する（§7.3）。
 - **行配置の移行は、新しい物理 ID への論理変更として行う。** 新旧の配置は別の物理キー空間を持ち、旧世代の読み手が見るキーを新世代の書き込みが上書きすることはない（§8.1、§10.1）。
 - **移行の各段階はスキーマ世代として確定する。** 旧形式の書き手を止める時点、二重書きの開始、切り替えは、すべて世代の commit で、古い世代で始めた書き手は commit 時に競合になる（§10.1）。
 
 ### 3.2 保持の契約
 
-古い版（削除マーカー、上書きされた値、旧物理 ID のデータ、退役したファイル）を回収してよい下限を `retention_floor` と呼び、L2 だけが計算する。
+保持には、保持するものが 3 種類ある。
+
+| 保持の対象 | 内容 | 回収する者 |
+|---|---|---|
+| MVCC 版 | ある時刻で読める行の版（削除マーカー、上書きされた値、旧物理 ID のデータ） | L1（Compaction）、L6（旧物理 ID の回収を依頼） |
+| 論理差分ログ | commit ごとの論理差分（§6.5） | L2 |
+| 適用位置と journal | Range の `(epoch, applied_index)` と、その後の適用列 | v0.9 のクラスタ層（本書は位置の記録だけ） |
+
+L2 は種類ごとに回収してよい下限を計算する。下限の計算は共通の `RetentionRegistry` が行い、保持者の登録・解除は種別ごとの契約に従う。
 
 ```text
-retention_floor = min( 現在の確定時刻,
-                       読み取りの pin,
-                       永続的な保持者（Changefeed の checkpoint、未解決の分散トランザクション、
-                                      Range の複製・スナップショット転送、バックアップ） )
+mvcc_floor      = min( 公開済み時刻, 読み取りの pin, MVCC 版を保持する永続的な保持者 )
+changelog_floor = min( 公開済み時刻, 論理差分ログを保持する永続的な保持者 )
+gc_safe_point   = これまでに回収を許可した mvcc_floor の最大値（永続化し、単調にしか進まない）
 ```
 
-- 保持者は L2 の `RetentionRegistry` に種類・識別子・時刻を登録する。読み取りの pin は揮発性、それ以外は KV に永続化し、再起動後に再登録される。読み手がいなくても、永続的な保持者がいれば下限は進まない。
-- L1 は `retention_floor` の数値を受け取って削除マーカーと旧版の除去を判断し（§5.4）、L6 は旧物理 ID の回収時期を判断する（§10.1）。どちらも保持者の中身を知らない。
-- 物理変更と移行のバックフィルは Changefeed に論理更新として出さない。Changefeed の元は L2 の commit 記録のうち、論理的な行の変化だけである（§6.5）。
+| 保持者 | 保持するもの | 解除できる者 | 解除に必要な証拠 | 保持の上限を超えたとき |
+|---|---|---|---|---|
+| 読み取りの pin | MVCC 版 | `ReadView` の Drop だけ | なし（揮発） | 上限なし |
+| Changefeed（#508 / #441） | 論理差分ログと、その再開に必要な MVCC 版 | Changefeed の所有者 | 所有者が永続化した checkpoint の前進、または gap の記録 | 所有者が gap を永続化してから解除する。gap は購読者への通知で、トランザクションの決定ではない |
+| 未解決の分散トランザクション（#187 / #274 / #275） | 開始時刻以降の MVCC 版 | トランザクションの調停者だけ | 永続化された commit / abort の決定、または fencing 済みの abort | **解除しない。** 上限を超えたら警告を出し、新しい書き込みを制限する |
+| Range の複製・転送（#440） | MVCC 版と適用位置以降の journal | Range の複製を所有するクラスタ層 | 転送完了、または epoch の変更による配置の削除 | 所有者が転送を中止してから解除する |
+| バックアップ | MVCC 版 | バックアップの所有者 | 完了または中止の記録 | 所有者が中止してから解除する |
+
+- 永続的な保持者の登録・前進・解除は、KV の `__retention__/` への書き込みとして commit パイプラインを通す。種別ごとの解除権限は、その書き込みの commit 条件として L2 が検証する。
+- **下限は過去に戻らない。** L2 は回収に使う前に `gc_safe_point` を永続化する。`hold(ts)` と `begin_at(read_ts)` は、`gc_safe_point` との比較と登録を同じロックの下で行い、`gc_safe_point` より古い時刻を原子的に拒否する。
+- **再起動時は、永続的な保持者をすべて復元してから回収を始める。** L1 の保守ワーカーと L6 の回収は、`RetentionRegistry` の復元が終わるまで下限を受け取らない。
+- L1 は `gc_safe_point` の数値を受け取って削除マーカーと旧版の除去を判断し（§5.4）、L6 は旧物理 ID の回収時期を判断する（§10.1）。どちらも保持者の中身を知らない。
+- 物理変更と移行のバックフィルは論理差分ログに書かない（§6.5）。
 
 ### 3.3 単一ファイルの正本規則
 
-版記録の各 Edit に単調増加する通番（`edit_seq`）を振り、コンテナとサイドカーのどちらが正本かを通番から一意に決める。
+正本の判定を、**物理的な基底を選ぶこと**と、**その基底の上に再生する論理履歴の末尾を決めること**の 2 つに分ける。r2 は両方を 1 つの通番で決めようとしたため、物理状態を変えない記録（収束の確認、WAL だけの commit）で判定が崩れた。
+
+| 事実 | 表すもの | 進む契機 |
+|---|---|---|
+| 物理状態の通番 `phys_seq` | どのファイル集合が有効か | ファイル集合を変える Edit（Flush / Compaction / Ingest / Reclaim / Import）だけ。収束の確認（Converge）は進めない |
+| `flushed_lsn` | その物理状態のファイルに反映済みの、MemTable 由来の最後の commit 位置 | Flush の Edit |
+| `max_ingest_lsn` | その物理状態に導入済みの、最後の取り込み commit の位置 | Ingest の Edit |
+| `commit_lsn` | 論理履歴（WAL の commit 記録）の位置 | すべての commit。物理状態を変えない commit でも進む |
+
+**正本が切り替わる原子点は 2 つだけである。**
+
+1. サイドカーの manifest に、ファイル集合を変える Edit を同期した時点（サイドカーの物理状態が新しくなる）。
+2. コンテナを最終名へ公開し、親ディレクトリを同期した時点（コンテナがその物理状態の正本になる）。
+
+それ以外の書き込み（Converge の記録、WAL への commit 記録、サイドカーの削除）は、物理的な基底を切り替えない。
 
 ```text
-コンテナ  : { db_uuid, converged_edit_seq = C, converged_lsn }
-サイドカー: { db_uuid, manifest の最後の完全な Edit の edit_seq = S, base_container_edit_seq = B }
+コンテナ  : { db_uuid, phys_seq = C, flushed_lsn, max_ingest_lsn }
+サイドカー: manifest の最後の完全な物理状態 { phys_seq = S, flushed_lsn, max_ingest_lsn,
+                                              base_container_phys_seq = B }
 
-正本 = サイドカー   if サイドカーの manifest が読め、db_uuid が一致し、S > C
-       コンテナ     if S <= C（サイドカーは収束済みの残り）
-       エラー        if db_uuid が不一致、B > C（サイドカーの前提のコンテナが失われた）、
-                       または正本が参照するファイルが欠けている・読めない
+1. 基底の選択
+   基底 = サイドカーの物理状態  if manifest が読め、db_uuid が一致し、S > C、かつ B = C
+          コンテナ               if manifest がない、または S <= C
+          エラー                  if db_uuid が不一致、または S > C かつ B != C
+2. 末尾の再生
+   同じ db_uuid の WAL にある、基底の flushed_lsn より後の確定済み commit 記録を、commit_lsn の順にすべて再生する。
+   取り込みの導入は commit_lsn > 基底の max_ingest_lsn のものだけ行う（§5.5.1）。
+   基底の flushed_lsn の直後から WAL が連続していなければエラー。
 ```
 
-退役の順序は「新しい状態が正本として耐久化され、親ディレクトリまで同期された後にだけ、古い状態を退役させる」に固定する（§5.7）。旧版の形式から最初の版を作るときは、旧形式の読み手が読んでいた集合をそのまま版にし、判別できないファイルは消さずに保全して open を失敗させる（§5.5.2）。
+収束の手順、WAL とサイドカーの退役は §3.4 の契約に従い、§5.7 で順序を固定する。
+
+### 3.4 削除と退役の契約
+
+r2 の Blocker は、どれも「何かを消す・退役させる判断を、それを必要とする持ち主の同意なしに行った」ことから出ていた。r3 では、消せるものの種類ごとに「まだ要る」と表明できる持ち主を列挙し、**すべての表明が外れたときだけ削除できる**という 1 つの形に揃える。RocksDB の obsolete file の判定（どの `Version` からも参照されず、`pending_outputs` にない）と `min_log_number_to_keep`、Pebble の obsolete テーブルと WAL の回収を手本にする。
+
+| 消すもの | 「まだ要る」と表明する持ち主（表明の形） | 表明を集める層 | 削除・退役を実行する層 |
+|---|---|---|---|
+| 版に載ったファイル | `Version` の参照（読み手、Compaction の入力、収束中の写し） | L1 `VersionSet` | L1 |
+| 書き込み中・導入待ちのファイル | 書き込み中のトランザクションと Flush / Compaction（`pending_outputs`）、WAL 上の未導入の commit 記録（`FileIngest`） | L1 のファイル状態分類（§5.5.1）。WAL 上の参照は L2 が渡す | L1 |
+| WAL セグメント | 基底になる物理状態の `flushed_lsn`（再生の下限）、未導入の取り込み commit、収束中の公開 | L1。`min_lsn_to_keep` = それらの最小 | L1 |
+| MVCC の旧版・削除マーカー | 読み取りの pin、MVCC 版を保持する保持者（§3.2）、未 Flush の MemTable と導入待ちの取り込み（§5.4 条件 4） | L2 の `gc_safe_point`、L1 の版 | L1（Compaction） |
+| 旧物理 ID のデータ | 旧世代を読む読み手と保持者（G2 の commit_ts と `gc_safe_point`） | L6 | L1（Reclaim） |
+| 論理差分ログ | Changefeed の checkpoint（§3.2） | L2 の `changelog_floor` | L2 |
+| サイドカー一式 | WAL の末尾、未収束の物理状態 | L1（§5.7 の prune 条件） | L1 |
+
+規則:
+
+- **表明は削除の前に永続化されているか、表明する持ち主が生きている間だけ揮発で持つ。** 再起動で失われる揮発の表明（読み取りの pin、`pending_outputs`）は、再起動後には持ち主もいないので、削除してよいことと一致する。永続の表明（保持者、WAL 上の commit 記録、版）は、再起動後に復元してから削除を始める。
+- **削除は表明を集め終わってからだけ行う。** リカバリでは「版の読み込み → WAL の検証と参照の収集 → 再生 → 保持者の復元 → 削除」の順を固定し、再生前には何も消さない（§5.5.1）。
+- **持ち主ごとに、表明を外せる条件と証拠が違う。** Changefeed は期限超過を gap として記録して外せるが、未解決の分散トランザクションは期限では外せない（§3.2 の表）。
+- 削除・退役を実行する層は、表明の中身を解釈しない。受け取るのは「この番号・位置・時刻までは誰も必要としない」という境界の値だけである。
+
+ある層の判断が別の層の事実に依存する箇所では、事実を持つ層が証拠を渡し、許可する層を 1 つに決める。
+
+| 判断 | 証拠を渡す層（証拠） | 許可する層 | 実行する層 |
+|---|---|---|---|
+| 版にない取り込みファイルを導入する | L2（確定済みの commit 記録と commit_lsn） | L2 | L1 |
+| 移行の段階・バッチを確定する | L3（世代キー）、クラスタでは capability epoch と所有者の fencing token | L2（commit 条件） | L6 |
+| 再送された要求を処理する | L2（要求記録） | L2（commit 条件） | L7 |
+| 保持者を外す | 保持者の種別ごとの証拠（§3.2） | 種別ごとの所有者 | L2 |
 
 ## 4. レイヤーと責務
 
@@ -127,7 +203,7 @@ L1 ファイル集合と版    版記録（物理変更の確定点）/ 取り�
 | レイヤー | 所有する責務 | そのレイヤーだけが保証する不変条件 | 上位へ渡すもの | 主なモジュール（現行） |
 |---|---|---|---|---|
 | L1 | ファイルの作成・公開・耐久化・削除、版記録、リカバリ、開いているファイル | 有効集合は版記録だけが決める。物理変更は論理内容を変えない。版にあるファイルが読めなければ open は失敗する | 不変の `Version`、`SuperVersion` | `alopex-core/src/lsm/`、`compaction/`、`storage/` |
-| L2 | `commit_ts` の採番、可視性、競合検出、保持の下限 | 論理変更は commit 記録の同期で一度に見え、それ以前は誰にも見えない。`retention_floor` より新しい版は回収されない | `ReadView`、`retention_floor`、`CommitDelta` | `alopex-core/src/lsm/snapshot.rs`、`txn/`、`kv/` |
+| L2 | `commit_ts` と `commit_lsn` の採番、可視性の公開、競合検出、保持の下限、論理差分ログ、要求記録 | 論理変更は commit 記録の同期で確定し、適用の後に `visible_ts` を進めて一度に見える。保持者の表明が外れていない版と差分は回収されない | `ReadView`、`gc_safe_point`、論理差分ログ | `alopex-core/src/lsm/snapshot.rs`、`txn/`、`kv/` |
 | L3 | 表・インデックス・行配置の定義と、表ごとの世代、物理 ID | 定義は読み取り点で解決する。古い世代で書いた変更は commit できない | `SchemaSnapshot` | `alopex-sql/src/catalog/`、`alopex-embedded/src/catalog*.rs` |
 | L4 | 行ハンドルと物理キー・外部 ID の対応、主キー条件のアクセス計画 | 同じ行は、同じ世代ならどの公開面から書いても同じ物理キーになる | `RowCodec`、`KeyAccessPlan` | `CanonicalRowKey`、`alopex-sql/src/storage/key.rs` |
 | L5 | 派生インデックスと共有キャッシュ | 共有キャッシュには確定済みの内容だけを置き、利用者の読み取り点に合わないものは返さない | 行ハンドルでの検索結果 | `alopex-sql` の索引、`alopex-embedded/src/hnsw_cache.rs`、FTS |
@@ -153,22 +229,27 @@ pub struct FileMeta {
     pub crc: u32,
     pub smallest_ts: u64,     // 含まれる版の最小・最大の commit_ts
     pub largest_ts: u64,
+    pub global_ts: Option<u64>, // 取り込みファイル: 全版をこの commit_ts とみなす（§5.3）
 }
 
 /// 版の差分。1 つの Edit は 1 回の同期で全部が確定するか、何も確定しない
 pub struct VersionEdit {
-    pub edit_seq: u64,                  // 単調増加。§5.7 の正本判定に使う
-    pub kind: EditKind,                 // Flush / Compaction / Ingest / Converge / Reclaim / Import
-    pub base_edit_seq: u64,             // 計画を立てたときの版（§5.2）
+    pub kind: EditKind,                 // Flush / Compaction / Ingest / Reclaim / Import / Converge
+    pub phys_seq: u64,                  // 適用後の物理状態の通番。Converge は進めない（§3.3）
+    pub base_phys_seq: u64,             // 計画を立てたときの物理状態（§5.2）
+    pub flushed_lsn: u64,               // Flush が進める。他の Edit は前の値を引き継ぐ
+    pub max_ingest_lsn: u64,            // Ingest が進める（§5.5.1 の冪等性）
     pub added: Vec<FileMeta>,
     pub removed: Vec<u64>,              // ファイル番号
     pub dropped_physical_ids: Vec<u32>, // 回収した旧物理 ID（§10.1）
-    pub log_number: Option<u64>,        // この Edit で不要になった WAL の位置
+    pub container_map: Option<ContainerMap>, // Converge: コンテナ内に移ったファイルとセクションの対応
     pub next_file_number: u64,
 }
 
 pub struct Version {
-    pub edit_seq: u64,
+    pub phys_seq: u64,
+    pub flushed_lsn: u64,
+    pub max_ingest_lsn: u64,
     pub levels: Vec<Vec<Arc<FileMeta>>>,
     pub segments: Vec<Arc<FileMeta>>,   // 列セグメント・overflow・ベクトル領域
 }
@@ -193,46 +274,72 @@ manifest と `CURRENT` の扱いは RocksDB に合わせる。
 
 Flush、Compaction、収束、回収はすべて次の手順で確定する。
 
-1. 計画を、その時点の版（`base_edit_seq`）に対して立てる。
+1. 計画を、その時点の物理状態（`base_phys_seq`）に対して立てる。出力に使うファイル番号を `pending_outputs` に登録する（§3.4。登録の間は回収されない）。
 2. 出力を一時名で書いて同期し、`LsmFs::publish` で最終名へ公開する（§5.8。親ディレクトリの同期を含む）。版にないので読み手からは見えない。
 3. `log_and_apply` で次を検証してから Edit を追記・同期する。**これが物理変更の唯一の確定点である。**
    - 入力のファイルがすべて現在の版に残っている（並行した Compaction に取られていない）。
-   - 計画が削除マーカーや旧版の除去に使った条件（§5.4）が、現在の版でも成り立つ。具体的には、`base_edit_seq` 以降に追加されたファイルのうち、出力のキー範囲と重なり、かつ `smallest_ts` が除去した版より古いものがない。
-   - 検証に失敗したら Edit を書かず、出力を孤立物として回収し、計画を立て直す。
-4. 入力を参照する `Version` がなくなったら、入力ファイルを削除する。
+   - 削除マーカーや旧版を除去した Compaction では、`base_phys_seq` 以降に版へ加わったファイルのうち、**入力ファイルのキー範囲の和**と重なり、`smallest_ts` が除去した版の時刻以下のものがない（§5.4）。出力の範囲ではなく入力の範囲で調べるので、出力が空でも、除去したキーが出力の範囲の外でも検査から漏れない。
+   - Flush では、それより古い immutable MemTable がすべて導入済みである（§5.4 条件 4）。
+   - 検証に失敗したら Edit を書かず、出力を `pending_outputs` から外して回収対象にし、計画を立て直す。
+4. Edit の同期後に `pending_outputs` から外す。入力を参照する `Version` がなくなったら、入力ファイルを削除する。
 
-Flush は MemTable の内容をそのまま SSTable にする物理変更である。MemTable にある版はすべて commit 記録で確定済みなので、Flush の Edit は可視性を変えない。Flush の Edit の `log_number` で、その MemTable の内容を含む WAL が不要になる。
+Flush は MemTable の内容をそのまま SSTable にする物理変更である。MemTable にある版はすべて commit 記録で確定済みなので、Flush の Edit は可視性を変えない。Flush の Edit は `flushed_lsn` をその MemTable の最後の commit_lsn に進め、WAL の再生の下限が上がる（§3.4）。
 
 ### 5.3 取り込み（論理変更に属するファイル）
 
 一括投入（CSV / Parquet の整列済み SSTable）、列セグメント、大きなトランザクションの overflow は、論理変更の一部として L2 が確定する。
 
-1. ファイルを一時名で書き、同期して最終名へ公開する（版にないので見えない）。ファイル内の版の時刻は仮の値で、実際の `commit_ts` は確定時に決まる（RocksDB の取り込みファイルの global seqno と同じ扱い）。
-2. トランザクションの commit で、L2 が commit パイプラインの中で `commit_ts` を採番し、`FileIngest` を含む commit 記録を WAL に書いて同期する。**ここで確定する。**
-3. 同じパイプラインの中で、L1 が `EditKind::Ingest` の Edit を版に導入する。導入前に始まった読み手は、`commit_ts` が自分の読み取り時刻より新しいので見えない。
-4. 2 と 3 の間で止まった場合、リカバリが WAL の commit 記録から Ingest の Edit を再適用する（ファイル番号で冪等）。2 より前に止まった場合、ファイルは版にも commit 記録にもないので孤立物として回収される。
+1. ファイルを staging 名で書いて同期する。L1 はそのファイル番号を、書き込み中のトランザクションの `pending_outputs` として登録する（§3.4。トランザクションが終わるまで回収されない）。ファイル内の版の時刻は仮の値で、実際の時刻は確定時に `global_ts` として決まる（RocksDB の取り込みファイルの global seqno と同じ扱い）。
+2. トランザクションの commit で、L2 が commit パイプラインの中で `commit_ts` と `commit_lsn` を採番し、`FileIngest`（ファイル番号、種類、キー範囲）を含む commit 記録を WAL に書いて同期する。**ここで確定する。** これ以降、ファイルは WAL 上の commit 記録が「まだ要る」と表明している状態になる。
+3. 同じパイプラインの中で、L1 が staging 名から最終名へ公開し（§5.8）、`global_ts = commit_ts`、`max_ingest_lsn = commit_lsn` とした Ingest の Edit を同期して版に導入する。その後に `pending_outputs` から外す。公開時刻を進めるのは導入の後なので（§6.1）、導入前に始まった読み手からは見えない。
+4. 2 と 3 の間で止まった場合、リカバリは WAL の末尾から `FileIngest` の参照を集めてファイルを保護し、`commit_lsn > max_ingest_lsn` なら導入する（§5.5.1）。2 より前に止まった場合、staging 名のファイルはどの記録にも参照されないので、再生の後に回収される。
+5. 導入済みのファイルを Compaction が別のファイルに置き換えた後に再生が起きても、導入するかどうかは `max_ingest_lsn` との比較で決まり、そのファイルが今あるかどうかには依存しない。
 
-索引への登録（L5）、カタログの更新（L3）も同じトランザクションに含める。表だけが見えて索引がない、という途中状態は存在しない。
+索引への登録（L5）、カタログの更新（L3）、論理差分（§6.5）も同じトランザクションに含める。表だけが見えて索引がない、という途中状態は存在しない。
 
 ### 5.4 削除マーカーと旧版の除去条件
 
-Compaction は、キー `k` の版のうち、`retention_floor`（§6.3）以下で最新のものより古い版を捨ててよい。削除マーカー自体を捨ててよいのは、次の 3 つをすべて満たすときだけとする。
+Compaction は、キー `k` の版のうち、`gc_safe_point`（§3.2）以下で最新のものより古い版を捨ててよい。削除マーカー（時刻 `t`）自体を捨ててよいのは、`k` について `t` より古い版を持ち得る**すべての源**に版がないと示せるときだけとする。
 
-1. 削除マーカーの `commit_ts` が `retention_floor` 以下である。
-2. 計画の基準版において、**入力以外のすべてのファイル**（レベルを問わない）のキー範囲が `k` を含まない。現行の [`compact.rs:327-347`](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/compact.rs#L327-L347) が入力以外の全レベルを検査しているのと同じ条件で、「出力レベルより下だけ」には緩めない。L0 で重なる古いファイルが入力から外れた計画でも、この条件で削除マーカーは残る。
-3. 確定時に §5.2 の手順 3 の検証が通る。
+| 源 | 条件 |
+|---|---|
+| 1. 読み手と保持者 | `t <= gc_safe_point`。`t` より前の時刻で読む読み手・保持者がいない |
+| 2. 版にあるファイル | 計画の基準の物理状態で、**入力以外のすべてのファイル**（レベルを問わない）のキー範囲が `k` を含まない。現行の [`compact.rs:327-347`](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/compact.rs#L327-L347) と同じ条件で、「出力レベルより下だけ」には緩めない |
+| 3. 計画後に版へ加わるファイル | 確定時に §5.2 手順 3 の検査（入力のキー範囲の和で調べる）が通る |
+| 4. 未 Flush の MemTable と導入待ちの取り込み | 次の不変条件で、`t` より古い版はすでに版にあるファイルにある |
 
-既存の方式設計 [alopex-db-design-spec.md §3.1.2](../concepts/alopex-db-design-spec.md) にある「最下層では削除マーカーを即時除去する」は、条件 1 と 2 を満たすときだけに改める（§16）。
+条件 4 の論証:
+
+- commit パイプラインは直列で、`commit_ts` と `commit_lsn` は同じ区間で採番されるので、どちらも同じ順に増える。MemTable への適用も commit 順で、MemTable の切り替えは commit の間でしか起きない。したがって、古い MemTable ほど小さい時刻の版だけを持つ。
+- immutable MemTable の Flush は作られた順にだけ版へ導入する（FIFO。§5.2 手順 3 で検証）。削除マーカー `t` がファイルにあるなら、それを含んでいた MemTable と、それより古いすべての MemTable はすでに導入済みである。`t` より新しい MemTable には `t` より大きい時刻の版しかない。
+- 取り込みファイルは commit 時に `global_ts` を受け取り、その commit は導入まで次の commit を通さない。WAL の再生はリカバリの中で、保守ワーカーの開始より前に終わる（§5.5.1）。旧形式からの Import の Edit は最初の Edit である。
+- 移行のバックフィルや再送された要求も通常の commit なので、新しい時刻を受け取る。過去の時刻で版を書く経路はない。
+
+既存の方式設計 [alopex-db-design-spec.md §3.1.2](../concepts/alopex-db-design-spec.md) にある「最下層では削除マーカーを即時除去する」は、この 4 条件を満たすときだけに改める（§16）。
 
 ### 5.5 リカバリ
 
 #### 5.5.1 通常のリカバリ
 
-1. §5.7 の規則で正本（コンテナかサイドカーか）を決める。
-2. `CURRENT` が指す manifest を読み、完全な Edit を順に適用して `Version` を復元する。
-3. 版にあるファイルの存在、大きさ、CRC を確認する。存在しない、または読めない場合は open をエラーで失敗させる。
-4. 版にないファイルのうち、ファイル番号が `next_file_number` 以上の一時名・最終名を孤立物として削除する。それ以外の版にないファイルは、Edit の `removed` に記録されていれば削除し、記録がなければ消さずに `quarantine/` へ移して警告する。
-5. WAL を最後の Edit の `log_number` から再生する。commit 記録に `FileIngest` があれば、Ingest の Edit を再適用する。
+L1 は、版にないファイルも含めてディレクトリのすべてのファイルを、次の**ファイル状態分類**の 1 つの関数で扱う。リカバリと運転中の回収は同じ関数を使う。
+
+| 状態 | 判定 | 扱い |
+|---|---|---|
+| Live | 現在の版にある | 読む。存在しない、または読めなければ open を失敗させる |
+| Pending | 版にないが、`pending_outputs` にある（運転中）、または WAL の末尾の確定済み commit 記録の `FileIngest` に参照され、その `commit_lsn > max_ingest_lsn`（リカバリ中） | 保護する。リカバリでは再生で導入する。存在しない、または読めなければ open を失敗させる |
+| Retired | Edit の `removed` に記録され、どの `Version` からも参照されない | 削除する |
+| Staged | staging 名で、どの記録にも参照されない | 削除する |
+| Unknown | 最終名で、上のどれでもない | 消さずに `quarantine/` へ移して警告する |
+
+リカバリの順序は固定で、手順 6 より前には何も消さない。
+
+1. §3.3 の規則で物理的な基底（コンテナかサイドカーか）を選ぶ。
+2. 基底の版を復元する（サイドカーなら `CURRENT` が指す manifest の完全な Edit を順に適用する）。
+3. WAL の、基底の `flushed_lsn` より後の部分を検証して読む（連続性と CRC。末尾の不完全な記録は切り詰める）。commit 記録の `FileIngest` を集め、Pending の集合を作る。
+4. Live と Pending のファイルの存在・大きさ・CRC を確認する。
+5. WAL の末尾を `commit_lsn` の順に再生する。行の変更は MemTable に適用し、`FileIngest` は `commit_lsn > max_ingest_lsn` のものだけ Ingest の Edit で導入する。それ以下のものは導入済み（その後 Compaction で置き換えられていても）なので何もしない。
+6. 状態分類を行い、Retired と Staged を削除し、Unknown を隔離する。
+7. `RetentionRegistry` の永続的な保持者を復元してから（§3.2）、公開時刻を設定し、保守ワーカーと回収を始める。
 
 読めないファイルを読み飛ばして open を成功させることはしない。
 
@@ -273,32 +380,53 @@ open 時は各ファイルのメタデータと CRC を確認したら閉じ、�
 
 ```rust
 pub struct ContainerIdentity {
-    pub db_uuid: [u8; 16],           // DB の作成時に決め、変えない
-    pub converged_edit_seq: u64,     // このコンテナが表す版の edit_seq
-    pub converged_lsn: u64,          // この版に含まれる最後の WAL 位置
+    pub db_uuid: [u8; 16],      // DB の作成時に決め、変えない
+    pub phys_seq: u64,          // このコンテナが表す物理状態
+    pub flushed_lsn: u64,
+    pub max_ingest_lsn: u64,
 }
 ```
 
-サイドカーの manifest の先頭レコードには `db_uuid` と、前提にしたコンテナの `base_container_edit_seq` を書く。正本の判定は §3.3 の規則で行う。現行の「`lsm.wal` があればサイドカーが正」は、通番による判定に置き換える。
+サイドカーの manifest の各物理状態には `base_container_phys_seq`（その物理状態が参照するコンテナ内のセクションが属するコンテナ）を持たせる。基底の選択と末尾の再生は §3.3 の規則で行う。現行の「`lsm.wal` があればサイドカーが正」は、この規則に置き換える。
 
-収束（converge）と退役の順序を固定する。
+**収束（converge）** は運転中に何度行ってもよい。
 
-1. 正本（サイドカー）の現在の版 `S` と、`S` が含む WAL 位置 `L` を取る。
-2. コンテナを一時名で書き、`converged_edit_seq = S`、`converged_lsn = L` を入れて同期する。
-3. 一時名からコンテナの最終名へ公開し、**親ディレクトリを同期する**。この時点でコンテナが正本になりうる（`S <= C` になる）。
-4. サイドカーの manifest に `EditKind::Converge`（`converged_edit_seq = S`）を追記して同期する。
-5. 4 の後にだけ、`L` 以前の WAL を退役させる。サイドカーを残して運転を続ける場合、サイドカーは引き続き新しい Edit を書き、`S' > C` になれば再び正本になる。
-6. サイドカーの削除（prune）は、ハンドルを閉じた後、`lsm.wal` → manifest → `sst/` → ディレクトリ本体の順に行う。途中で止まっても `S <= C` なのでコンテナが正本になる。
+1. 物理変更の経路を収束が占有する（収束が終わるまで、ファイル集合を変える Edit は確定しない。commit は止めない）。現在の物理状態 `S`（`flushed_lsn`、`max_ingest_lsn`）を `Version` の参照で固定する。
+2. コンテナを一時名で書き、`phys_seq = S` を入れて同期する。
+3. 一時名からコンテナの最終名へ公開し、親ディレクトリを同期する。**ここが原子点で、以後 `S = C` なので基底はコンテナになる。** サイドカーの WAL にある `flushed_lsn` より後の commit は、引き続きその上に再生される。
+4. サイドカーの manifest に Converge の記録（`container_map` で、コンテナ内に移ったファイルと新しいセクションの対応を書く。`phys_seq` は進めない）を追記して同期する。これ以降のサイドカーの物理変更は `base_container_phys_seq = S` を前提にする。
+5. 物理変更の経路を解放する。
 
-この順序で、レビューの 2 つの停止点は次のように扱われる。
+3 と 4 の間で止まった場合、`S = C` なのでコンテナが基底になる。サイドカーの manifest は古いセクション参照を持つが使われず、次の open でコンテナを基底に manifest を作り直す（manifest の切り替え）。
 
-| 停止点 | 状態 | 判定 |
+**WAL の退役** は §3.4 の `min_lsn_to_keep` だけで決める。収束そのものは WAL を退役させない。
+
+```text
+min_lsn_to_keep = min( 基底になり得る最新の物理状態の flushed_lsn + 1,
+                       未導入の取り込み commit の commit_lsn )
+```
+
+基底になり得る最新の物理状態は、サイドカーの manifest かコンテナのうち §3.3 で選ばれる方で、その Edit または公開の同期が完了したものに限る。論理差分の履歴は WAL ではなく KV の論理差分ログにあるので（§6.5）、WAL の退役で Changefeed の再開に必要な履歴は失われない。
+
+**サイドカーの削除（prune）** は、WAL の末尾がなくなったことを確かめてからだけ行う。
+
+1. 新しい commit を止める（commit パイプラインを閉じる）。
+2. MemTable を Flush し、物理状態 `S+1`（`flushed_lsn` = 最後の commit_lsn）を確定する。
+3. 上の収束を `S+1` で行う。
+4. コンテナの `flushed_lsn` が WAL の最後の確定 commit の `commit_lsn` と等しく、未導入の取り込みがないことを照合する。一致しなければ prune しない。
+5. `lsm.wal` → manifest → `sst/` → ディレクトリ本体の順に削除し、それぞれの後に親ディレクトリを同期する。
+
+| 停止点 | 状態 | 基底と再生 |
 |---|---|---|
-| コンテナ V を残してサイドカーで V+1 の Flush を確定し、WAL を退役させ、収束前に停止 | `S = V+1 > C = V` | サイドカーが正本。退役した WAL の内容は V+1 の SSTable にある |
-| 収束で置換した後、古いサイドカーが残ったまま停止 | `S <= C` | コンテナが正本。サイドカーの SSTable は採用しない |
-| 手順 2 の途中で停止 | コンテナの一時名だけがある | 一時名は孤立物。サイドカーが正本 |
+| コンテナ V のまま、サイドカーで Flush の V+1 を確定し、`flushed_lsn` まで WAL を退役させて停止 | `S = V+1 > C = V`、`B = V` | サイドカーが基底。WAL の末尾を再生 |
+| 収束の手順 3 の直後 | `S = C` | コンテナが基底。サイドカーの WAL の末尾を再生 |
+| 収束の手順 4（Converge の記録）の直後 | `S = C`（Converge は `phys_seq` を進めない） | 同上 |
+| 同じ物理状態のまま WAL にだけ commit が追加された後 | `S = C`、WAL に `flushed_lsn` より後の記録 | コンテナが基底。その記録をすべて再生 |
+| 収束の手順 2 の途中 | コンテナの一時名だけがある | 一時名は Staged。サイドカーが基底 |
+| prune の `lsm.wal` 削除後 | 手順 4 の照合で末尾はない | コンテナが基底。再生なし |
+| prune の manifest 削除後 | サイドカーの manifest がない | コンテナが基底。残った `sst/` は Unknown ではなく prune の残りとして削除する（コンテナに識別子があり、`lsm.wal` も manifest もない場合に限る） |
 
-収束の受け入れ試験として、正常に収束した後のコンテナを別のディレクトリへ単体でコピーして開き、全件を元の DB と照合する（§13.1）。
+収束の受け入れ試験として、正常に収束した後のコンテナを別のディレクトリへ単体でコピーして開き、全件と論理差分ログを元の DB と照合する（§13.1）。
 
 ### 5.8 ファイル操作境界と耐久化
 
@@ -337,84 +465,135 @@ pub struct FaultInjectingFs<F: LsmFs> { /* ... */ }
 ```text
 commit(txn):
   直列化区間に入る
-    1. 読み取り集合（スキーマ世代キーを含む、§7.3）と書き込み集合の競合を検証する
-    2. commit_ts を採番する（外部時刻が与えられていればそれを検証して使う、§6.4）
+    1. 読み取り集合と書き込み集合の競合を検証する。読み取り集合には、スキーマ世代キー（§7.3）、
+       要求記録キー（§6.4）、クラスタでは capability epoch と所有者の fencing token のキー（§10.1）を含む
+    2. commit_ts と commit_lsn を採番する（外部時刻が与えられていればそれを検証して使う、§6.4）
     3. commit 記録を WAL に追記して同期する   ← ここで確定
-       { commit_ts, 書き込み集合, FileIngest[], 適用位置[]（§6.4）, TxnKind }
+       { commit_lsn, commit_ts, TxnKind, 書き込み集合（論理差分ログ §6.5 と要求記録を含む）,
+         FileIngest[], 適用位置[] }
     4. MemTable に適用し、FileIngest があれば L1 に Ingest の Edit を導入する
-    5. 可視化する（この commit_ts 以下の読み取りで見えるようにする）
+    5. 公開時刻 visible_ts を commit_ts に進める
   直列化区間を出る
 ```
 
-- 手順 3 より前に失敗した場合、何も見えない。手順 3 の後に止まった場合、リカバリが WAL から手順 4 を再実行する。
-- 二次インデックス、FTS、HNSW の確定済みの内容、カタログ、ジョブ状態、再開点はすべて書き込み集合に含まれる。L5 の索引登録が失敗したら commit 自体を失敗させ、表だけが見える状態は作らない。
+- **可視条件は `commit_ts <= read_ts` である。** 新しい読み手の `read_ts` は `visible_ts` 以下から取る。`visible_ts` は手順 4 がすべて終わってから進むので、適用途中の状態はどの読み手にも見えない。
+- 手順 3 より前に失敗した場合、何も見えず、何も確定していない。
+- **手順 3 の同期結果が不明な場合、または手順 4 が失敗した場合**、その commit は確定している可能性がある。L2 は停止状態になり、`visible_ts` を進めず、以降の commit を受け付けない（読み取りは `visible_ts` 以下で続けられる）。再オープンのリカバリが WAL を再生して状態を揃える。呼び出し元には「結果不明」を返し、要求記録（§6.4）で後から結果を確かめられるようにする。
+- 二次インデックス、FTS、HNSW の確定済みの内容、カタログ、ジョブ状態、再開点、論理差分、要求記録はすべて書き込み集合に含まれる。L5 の索引登録が失敗したら commit 自体を失敗させ、表だけが見える状態は作らない。
 - 物理変更（§5.2）はこのパイプラインを通らない。物理変更は論理内容を変えないので、可視性の判断に関わらない。
 
 ### 6.2 ReadView の取得
 
-読み取りの開始は 1 つの操作で、読み取り時刻と、その時刻で読むべき MemTable と版の組をまとめて取得する。
+読み取りの開始は 1 つの操作で、読み取り時刻と、その時刻で読むべき MemTable と版の組、必要なら Range の適用位置をまとめて取得する。
 
 ```rust
 pub struct ReadView {
     pub read_ts: u64,
     pub pin: SnapshotPin,             // Drop で解除する
     pub sv: Arc<SuperVersion>,        // { memtables, immutables, version }
+    pub applied: Vec<AppliedPosition>,// { range_id, epoch, applied_index }。単一ノードでは空
+}
+
+/// v0.9 のための予約: follower read などで、読む前に満たすべき Range の適用位置
+pub struct RangeReadRequirement { pub range_id: u64, pub epoch: u64, pub min_applied_index: u64 }
+
+pub enum ReadError {
+    BelowSafePoint,                                // read_ts < gc_safe_point。上位は失敗を返す
+    NotYetApplied { range_id: u64, applied: u64 }, // 上位は待つ
+    EpochMismatch { range_id: u64, current: u64 }, // 上位は経路を引き直す
 }
 
 impl Mvcc {
     /// SuperVersion の切り替え（Flush の導入）と同じロックの下で、
     /// 時刻の採番・pin の登録・SuperVersion の取得を行う
     pub fn begin(&self) -> ReadView;
-    /// 外部から読み取り時刻を指定する（§6.4）
-    pub fn begin_at(&self, read_ts: u64) -> Result<ReadView, TsError>;
+    /// 外部から読み取り時刻を指定する（§6.4）。gc_safe_point との比較と pin の登録、
+    /// 適用位置の照合を同じロックの下で行う
+    pub fn begin_at(&self, read_ts: u64, ranges: &[RangeReadRequirement]) -> Result<ReadView, ReadError>;
 }
 ```
 
 - Flush は、新しい SSTable を含む版と、Flush 済みの MemTable を除いた MemTable 群を、新しい `SuperVersion` として同じロックの下で入れ替える（RocksDB の SuperVersion と同じ）。読み手が「古い版」と「Flush 後の MemTable」という食い違った組を持つことはない。
+- 適用位置は、適用したエントリの内容と同じ commit 記録で KV に書かれる（§6.4）。`begin_at` は `visible_ts` 時点の適用位置を同じロックの下で読むので、照合した位置と読む状態が食い違うことはない。
 - `ReadView` は、それを使う最後のイテレータやキャッシュのロードが終わるまで保持する。`SnapshotPin` の Drop で pin が外れる。
-- L1 は `ReadView` の中身を知らない。L1 が受け取るのは `retention_floor` の数値と、`Version` の参照カウントだけである。
+- L1 は `ReadView` の中身を知らない。L1 が受け取るのは `gc_safe_point` の数値と、`Version` の参照カウントだけである。
 
 ### 6.3 保持の契約
 
+§3.2 の契約を L2 の API にする。
+
 ```rust
 pub enum RetentionHolder {
-    ReadPin,                                   // 揮発。ReadView ごと
-    Changefeed { feed_id: u64 },               // 永続。checkpoint の時刻
-    DistributedTxn { txn_id: u128 },           // 永続。未解決の分散トランザクションの開始時刻
-    RangeReplica { range_id: u64, epoch: u64 },// 永続。複製・スナップショット転送が必要とする時刻
-    Backup { backup_id: u64 },                 // 永続
+    ReadPin,                                    // 揮発。ReadView ごと
+    Changefeed { feed_id: u64 },                // 永続。論理差分ログと MVCC 版
+    DistributedTxn { txn_id: u128 },            // 永続。MVCC 版
+    RangeReplica { range_id: u64, epoch: u64 }, // 永続。MVCC 版と適用位置以降
+    Backup { backup_id: u64 },                  // 永続。MVCC 版
+}
+
+pub enum ReleaseEvidence {
+    CheckpointAdvanced { ts: u64 },      // Changefeed
+    GapRecorded { from_ts: u64 },        // Changefeed のみ
+    TxnResolved { decision_key: Key },   // DistributedTxn: 永続化された commit / abort の決定
+    TxnFenced { fencing_token: u64 },    // DistributedTxn: fencing 済みの abort
+    TransferDone,                        // RangeReplica
+    EpochRemoved { epoch: u64 },         // RangeReplica
+    OwnerAborted,                        // Backup / RangeReplica
 }
 
 impl RetentionRegistry {
-    pub fn hold(&self, holder: RetentionHolder, ts: u64) -> RetentionGuard;
-    pub fn advance(&self, holder: &RetentionHolder, ts: u64);
-    /// 回収してよい下限。保持者がいなければ現在の確定時刻
-    pub fn floor(&self) -> u64;
+    /// gc_safe_point より古い ts は、比較と登録を同じロックの下で行って拒否する
+    pub fn hold(&self, holder: RetentionHolder, ts: u64) -> Result<RetentionGuard, BelowSafePoint>;
+    pub fn advance(&self, holder: &RetentionHolder, ts: u64) -> Result<()>;
+    /// 種別ごとに受け付ける証拠が決まっている。合わない証拠は拒否する
+    pub fn release(&self, holder: &RetentionHolder, evidence: ReleaseEvidence) -> Result<()>;
+    pub fn mvcc_floor(&self) -> u64;
+    pub fn changelog_floor(&self) -> u64;
+    /// mvcc_floor まで回収を許可し、その値を永続化してから返す。単調にしか進まない
+    pub fn authorize_gc(&self) -> u64;
 }
 ```
 
-- 永続的な保持者の登録・更新・解除は、KV の `__retention__/` への書き込みとして commit パイプラインを通す。再起動時に読み直して再登録する。
-- `floor()` は L1 の Compaction（§5.4）と L6 の回収（§10.1）が使う唯一の値である。
-- v0.9 で使う保持者（Changefeed、分散トランザクション、Range 複製）の実装はそれぞれの issue が所有する。本書は登録の型と、下限がそれらを越えて進まないことだけを定める。単一ノードで保持者を持つのは、[#508](https://github.com/alopex-db/alopex/issues/508)（単一サーバーの Changefeed の checkpoint と retention）が最初になる。保持の上限（ディスク使用量や期限）を越えた保持者は、黙って下限を進めず、保持者側にギャップとして通知して解除する（#508 の「retention 超過時は gap を明示」と同じ）。
+- 永続的な保持者の `hold` / `advance` / `release` は、KV の `__retention__/` への書き込みとして commit パイプラインを通す。証拠の検証（決定キーが確定済みか、fencing token が現行か）は、その commit の読み取り集合に入れて行う。
+- `authorize_gc` が返した値だけが L1 と L6 に渡る。再起動後は、永続的な保持者の復元が終わるまで `authorize_gc` は前回の永続値を返す（進めない）。
+- v0.9 で使う保持者の実装はそれぞれの issue が所有する。単一ノードで最初に保持者を持つのは [#508](https://github.com/alopex-db/alopex/issues/508)（単一サーバーの Changefeed の checkpoint と retention）である。保持の上限を超えたときの扱いは §3.2 の表のとおりで、Changefeed だけが gap を記録して外せる（#508 の「retention 超過時は gap を明示」）。
 
-### 6.4 外部時刻と Range の適用位置（v0.9 のための予約）
+### 6.4 外部時刻・Range の適用位置・要求記録（v0.9 のための予約）
 
 クラスタ層の実装は本書の範囲外だが、次の境界を L2 に予約し、単一ノードの実装でも型として持つ。
 
 | 境界 | 内容 | 使う issue |
 |---|---|---|
-| 外部時刻 | `begin_at(read_ts)` と `commit_at(commit_ts)`。時刻の供給元（Chirps の HLC / TSO）は L2 の外にあり、L2 は単調性と `retention_floor` 以上であることだけを検証する | #187、#274 |
-| 適用位置 | Raft で適用したエントリの `(range_id, epoch, applied_index)` を、そのエントリが書いた内容と**同じ commit 記録**に含める。行と適用位置が別々に確定することはなく、再適用は `applied_index` 以下を捨てることで冪等になる | #440 |
-| 冪等性の記録 | 要求の識別子と結果を、変更と同じ commit 記録に含める | [#504](https://github.com/alopex-db/alopex/issues/504)、#275 |
+| 外部時刻 | `begin_at(read_ts, …)` と `commit_at(commit_ts)`。時刻の供給元（Chirps の HLC / TSO）は L2 の外にあり、L2 は単調性と `gc_safe_point` 以上であることだけを検証する | #187、#274 |
+| 適用位置 | Raft で適用したエントリの `(range_id, epoch, applied_index)` を、そのエントリが書いた内容と**同じ commit 記録**に含める。再適用は `applied_index` 以下を捨てることで冪等になる。読み手は `RangeReadRequirement` で必要な位置を渡し、不足・epoch の不一致・期限切れを区別して受け取る（§6.2） | #440、#274 |
+| 要求記録 | 下の契約で、再送された要求の二重実行を防ぐ | [#504](https://github.com/alopex-db/alopex/issues/504)、#275 |
+| 移行の権限 | 段階の変更とバッチの commit 条件に、capability epoch と所有者の fencing token を含める（§10.1） | #187 |
 | 保持者 | §6.3 の `Changefeed`、`DistributedTxn`、`RangeReplica` | #441、#508、#187、#440 |
 
-### 6.5 CommitDelta と Changefeed
+**要求記録の契約。** 要求のキーは `__requests__/<principal>/<db>/<request_id>`、値は `{ payload_hash, outcome, commit_ts, expires_at }` とする。
 
-Changefeed の元は、commit 記録から作る論理的な変更（[#507](https://github.com/alopex-db/alopex/issues/507) の CommitDelta）だけとする。
+- 要求を実行するトランザクションは、要求キーを**読み取り集合と書き込み集合の両方**に入れる。初回と再送が同時に「未登録」を読んでも、両方が同じキーを書くので、後から commit する方は §6.1 手順 1 で競合になる。再試行した側は登録済みの記録を読む。
+- 記録がない: 変更を実行し、同じ commit で記録を書く。
+- 記録があり、`payload_hash` が一致: 変更を実行せず、記録した `outcome` を返す。commit 後に応答を失った場合もこれで結果を受け取れる。
+- 記録があり、`payload_hash` が不一致: `PayloadMismatch` を返す。
+- `expires_at` を過ぎた要求 ID: 記録は保持期間の後に回収されるので、要求 ID に含まれる発行時刻が保持期間より古いものは `RequestExpired` として拒否する（記録がないことを「未実行」と取り違えない）。
+- 記録は KV のデータなので、Range とともに複製され、別の leader に再送しても同じ記録を読める。
 
-- commit 記録は `TxnKind` を持つ。`User`（通常の DML / DDL）だけが行の変化として CommitDelta に出る。`Reorganization`（移行のバックフィル、旧物理 ID の回収）は物理配置の変更なので出さない。
-- 移行中の二重書き（§10.1）で、1 つの論理的な行の変更が新旧 2 つの物理キーに書かれても、CommitDelta には L4 が論理行として 1 件だけ出す。
-- Flush、Compaction、収束は commit 記録を作らないので、CommitDelta に現れない。
+### 6.5 論理差分ログ（CommitDelta）と Changefeed
+
+Changefeed（[#507](https://github.com/alopex-db/alopex/issues/507) / #508 / #441）が再生する差分は、WAL から後で作るのではなく、**commit と同じ確定点で論理差分ログに書く**。WAL は物理状態の再生のためのもので、差分の履歴の保持には使わない。
+
+| 責務 | 層 |
+|---|---|
+| 1 トランザクションの差分の内容を作る（論理表、行の論理 ID、before / after、DDL） | L4（実行器の書き込みバッファから、commit 要求の時に作る） |
+| 差分を commit と原子的に永続化し、commit 順に並べ、保持と回収を行う | L2（中身は解釈しない） |
+| どこまで読んだかを持ち、保持を宣言する | Changefeed の所有者（§3.2） |
+
+- **差分の正規形。** L4 は、トランザクションの中で同じ行に起きた変更を 1 件にまとめる。before は、そのトランザクションが読み取り集合に入れて読んだ確定版で、§6.1 の競合検証により commit 直前の確定版と一致する。after は最終状態である。INSERT → UPDATE → DELETE のように before も after も「なし」になる行は出さない。DDL は文の順に、行の差分とは別の種類として出す。
+- **書き込み先。** L2 は差分を `__changelog__/<commit_ts>` に、commit 記録の書き込み集合の一部として書く。1 トランザクションは 1 エントリで、エントリの境界がトランザクションの境界になる。位置は `commit_ts`（とエントリ内の順序）で、commit 順に並ぶ。
+- **取り込み。** 一括投入のトランザクションは、取り込むキー範囲にある既存の行を読み取り集合に入れる。L4 はその before と、取り込むファイルの行を after として差分を作る。既存の行がない範囲なら INSERT だけになる。ファイル番号とキー範囲だけから差分を推定することはしない。
+- **出さないもの。** `TxnKind::Reorganization`（移行のバックフィル、旧物理 ID の回収）は差分を出さない。移行中の二重書きでは、L4 が論理行として 1 件だけ出す。Flush、Compaction、収束は commit 記録を作らないので差分に現れない。
+- **保持。** 差分ログは KV のデータなので、Flush・Compaction・収束を通ってコンテナに入る。WAL を退役させても、単体コンテナへ収束しても、`changelog_floor` より新しい差分は残る。L2 は `changelog_floor` より古いエントリだけを削除する。
 
 ## 7. L3 スキーマ世代
 
@@ -465,7 +644,7 @@ pub struct SchemaSnapshot {
 
 ### 7.4 同時に存在する世代の数
 
-- **読み手が使う世代の数に上限はない。** 読み手は `read_ts` でカタログを読んで世代を解決するので、何世代前の定義でも MVCC で読める。読み手が見る旧世代のデータは `retention_floor` が保持する（§6.3）。
+- **読み手が使う世代の数に上限はない。** 読み手は `read_ts` でカタログを読んで世代を解決するので、何世代前の定義でも MVCC で読める。読み手が見る旧世代のデータは `gc_safe_point` が保持する（§6.3）。
 - **書き手が commit できるのは現在の世代だけ。** 古い世代で書いた変更は §7.3 で競合になるので、世代の数を制限して書き手を守る必要はない。
 - 共有カタログキャッシュの容量は性能のための上限で、正しさに関係しない。追い出された世代は、必要になったら `read_ts` で読み直す。
 - 複数ノードで「同時に有効な世代は隣り合う 2 つまで」を保証する仕組み（CockroachDB の descriptor lease と `WaitForOneVersion`、F1 の 2 状態規則）は v0.9 のクラスタ層の責務とし、本書では DDL の commit がその待機を挟める位置（§6.4 の外部時刻と同じく L2 の外からの要求）だけを予約する。
@@ -562,15 +741,17 @@ pub struct DerivedCacheKey {
 |---|---|---|---|---|
 | 開始前 | G0 | 旧 | 旧 | 移行の開始（DDL と同じ論理変更）で、新しい物理 ID を割り当て G1 を commit |
 | 二重書き（Backfilling） | G1 | 旧 | 旧 + 新 | バックフィルの再開点が範囲の終わりに達し、それが commit されている |
-| 切り替え（Switched） | G2 | 新 | 新 | `retention_floor` が G2 の commit_ts を越える（旧を読む読み手と保持者がいない） |
+| 切り替え（Switched） | G2 | 新 | 新 | `gc_safe_point` が G2 の commit_ts を越える（旧を読む読み手と保持者がいない） |
 | 回収（Cleanup） | G3 | 新 | 新 | 旧物理 ID の範囲を回収し、G3 を commit |
 | 完了 | G3 | 新 | 新 | — |
 
 - **旧形式の書き手を止める時点は G1 の commit である。** G0 で書き始めたトランザクションは、G1 の commit の後に commit しようとすると、世代キーの競合（§7.3）で失敗する。G1 の書き手は RowCodec の `write_targets` に従い、INSERT、UPDATE、DELETE、主キーの変更（旧ハンドルの削除と新ハンドルの挿入）を新旧両方に反映する。
 - **バックフィルのバッチは通常の論理変更（`TxnKind::Reorganization`）である。** バッチは旧配置の範囲を読み取り集合に入れて読み、新配置へ書き、インデックスの内容と再開点を同じ commit で書く。読んだ後に通常の書き手が同じ行を変更して先に commit していれば、バッチは競合になって読み直す。新配置にすでにある行（G1 の書き手が書いたもの）は、旧配置の版より新しいので上書きしない。
 - **切り替えの前提は全範囲の完了である。** 再開点が範囲の終わりに達していなければ G2 を commit しない。
-- **旧物理 ID の回収は、旧を見る読み手と保持者がいなくなってからである。** L6 は `retention_floor` で時期を判断し、L1 に `Reclaim` の Edit（`dropped_physical_ids`）を依頼する。L1 は旧 ID の範囲を含むファイルを、Compaction の中で読み捨てる（範囲の削除）。
+- **旧物理 ID の回収は、旧を見る読み手と保持者がいなくなってからである。** L6 は `gc_safe_point` で時期を判断し、L1 に `Reclaim` の Edit（`dropped_physical_ids`）を依頼する。L1 は旧 ID の範囲を含むファイルを、Compaction の中で読み捨てる（範囲の削除）。
 - ジョブの状態と再開点は KV に永続化する。強制終了の後は、open 時にジョブ状態を読んで再開点から続ける。
+
+- **移行の権限（v0.9 のための予約）。** 段階の変更とバックフィルのバッチは、表の世代キーに加えて、移行ジョブの所有者キー `__jobs__/<job_id>/owner`（fencing token）を読み取り集合に入れて commit する。所有者を移すときは新しい token を書くので、古い所有者のバッチや段階の変更は、表の世代が G1 のままでも競合になる。クラスタでは同じ方法で capability epoch のキー（#187 の capability intersection を確定した結果）も読み取り集合に入れ、新形式の書き込みの前に capability が確定していることを commit 条件にする。単一ノードでは所有者はローカルの 1 つで、capability は常に満たされる。lease の実装は #187 に残す。
 
 ### 10.2 保守ワーカー
 
@@ -590,7 +771,7 @@ pub struct DerivedCacheKey {
 
 | ID | 再現された事象 | 起こり得なくする規則 |
 |---|---|---|
-| B1 | 廃棄記録の書き込み失敗後、削除した値が再オープンで戻る | §5.1 版記録だけが有効集合を決める、§5.2 確定は 1 回で計画時と確定時の版を検証、§5.4 削除マーカーは入力以外の全ファイルと `retention_floor` で判断、§5.7 正本は通番で決める |
+| B1 | 廃棄記録の書き込み失敗後、削除した値が再オープンで戻る | §5.1 版記録だけが有効集合を決める、§5.2 確定は 1 回で計画時と確定時の版を検証、§5.4 削除マーカーは入力以外の全ファイルと `gc_safe_point` で判断、§5.7 正本は通番で決める |
 | B2 | 移行前に始めたトランザクションで行が 1 → 0 件、UPDATE / DELETE が 0 件で成功 | §7.2 SchemaSnapshot と依存の登録、§7.3 世代キーを競合検出に含める、§8.1 新旧は別の物理 ID、§10.1 段階は世代 |
 | B3 | ファイル記述子の上限が低いと open が成功し、キーが欠ける | §5.5.1 版にあるファイルが読めなければ open 失敗、§5.6 起動時も TableCache の上限に従う |
 | B4 | 移行前に検索した HNSW が移行後に誤った主キーを返す | §9.2 共有キャッシュは確定済みの内容と `content_ts` で識別、§9.3 新しい配置は新しい物理インデックス ID |
@@ -622,6 +803,23 @@ pub struct DerivedCacheKey {
 | Medium | M1 の失敗原因はまだ仮説 | 検証 | §11.1 M1 を仮説と明記、§13.3 適合試験 |
 | Low | 起動時の一時保持と常設キャッシュの上限を区別する | 単一ファイルの正本（旧形式の入力） | §1 の事実を訂正、§5.5.2 旧形式ごとに集合・配置・退役を表すもの、§5.6 起動時も上限に従う |
 
+### 11.3 r2 の再レビュー（[PR #60 review 6344108822](https://github.com/alopex-db/docs/pull/60#pullrequestreview-6344108822)）
+
+| 重大度 | 指摘 | 原因 | r3 の規則 | 最悪の割り込み手順 |
+|---|---|---|---|---|
+| Blocker | WAL が参照する確定済み取り込みファイルを再生前に消す | ファイル状態の分類が 1 つでない | §3.4 削除と退役の契約、§5.5.1 ファイル状態分類とリカバリの順序、§5.3 `max_ingest_lsn` による冪等性 | §13.6 W1 |
+| Blocker | Converge の記録が正本の判定を反転させる | 物理版と論理履歴の混同 | §3.3 `phys_seq` と `commit_lsn` の分離、正本が切り替わる原子点、§5.7 収束・WAL の退役・prune | §13.6 W2 |
+| Blocker | 出力の範囲での再検査が、空の出力や範囲外のキーを見逃す | 古い版の源を列挙していない | §5.4 4 つの源、§5.2 入力範囲での再検査と FIFO の Flush | §13.6 W3 |
+| Blocker | WAL の退役で Changefeed の再開に必要な差分履歴が失われる | 保持するものを区別していない | §6.5 論理差分ログを commit と同じ確定点で KV に書く、§3.2 `changelog_floor` | §13.6 W4 |
+| High | 期限超過ですべての保持者を外すと未解決 txn の履歴を失う | 保持者ごとの解除権限がない | §3.2 種別ごとの解除権限と証拠、`gc_safe_point` の単調性、復元後に回収を開始、§6.3 | §13.6 W5 |
+| High | 外部 read_ts と下限の比較では follower の適用待ちを表せない | 適用位置を ReadView に結んでいない | §6.2 `RangeReadRequirement` と `ReadError`、§6.4 | §13.6 W6 |
+| High | 表世代の OCC では migration owner と capability epoch を検証できない | 権限の証拠が commit 条件にない | §10.1 所有者の fencing token と capability epoch を読み取り集合に入れる | §13.6 W7 |
+| High | 要求 ID と結果の保存だけでは二重実行を防げない | 要求記録が直列化点にない | §6.4 要求記録の契約 | §13.6 W8 |
+| High | TxnKind と二重書きの除外だけでは正規の CommitDelta が決まらない | 差分の内容の所有者がいない | §6.5 L4 が正規形を作り、L2 が永続化と順序を持つ | §13.6 W9 |
+| High | 可視条件の不等号が逆 | 公開の規則がない | §6.1 `commit_ts <= read_ts`、`visible_ts` は適用の後、結果不明時の停止 | §13.6 W10 |
+| Medium | 正常対照でキャッシュを温めている | 試験手順 | §13.3 対照と破損を独立したコピーで行い、実際の read を観測 | — |
+| Medium | 10 回の反復と p99 の標本単位が未分離 | 試験手順 | §13.4 run 内の観測数、run 間の集計と信頼区間、退行の向き、保留の規則 | — |
+
 ## 12. 用途別最適化の配置
 
 | 用途 | 置くレイヤー | 守る契約 |
@@ -640,9 +838,12 @@ pub struct DerivedCacheKey {
 
 ### 13.1 障害注入
 
-- `FaultInjectingFs` で、Flush・Compaction・取り込み・収束・回収・manifest の切り替えの各段階（一時ファイル作成、書き込み、同期、公開、親ディレクトリの同期、manifest 追記、`CURRENT` の公開、入力削除、WAL の退役）に、失敗・遅延・強制終了を注入する。再オープン後の内容が、注入前の確定状態と一致すること。
-- 取り込みの途中（ファイル公開後・commit 記録前、commit 記録後・版の導入前）で停止し、再オープン後に前者では見えず、後者では見えること。導入の前に始まった読み手からは、どちらでも見えないこと。
-- §5.7 の停止点（収束の各手順の間）すべてで停止し、通番による判定が正しい正本を選ぶこと。正常に収束したコンテナを別のディレクトリへ単体でコピーして開き、全件を照合すること。
+- `FaultInjectingFs` で、Flush・Compaction・取り込み・収束・回収・manifest の切り替え・prune の各段階（一時ファイル作成、書き込み、同期、公開、親ディレクトリの同期、manifest 追記、`CURRENT` の公開、入力削除、WAL の退役、サイドカーの各削除）に、失敗・遅延・強制終了を注入する。再オープン後の内容と論理差分ログが、注入前の確定状態と一致すること。
+- 取り込みの途中（staging 書き込み後・commit 記録前、commit 記録後・版の導入前）で停止し、再オープン後に前者では見えず回収され、後者では見えること。導入の前に始まった読み手からは、どちらでも見えないこと。導入済みの取り込みファイルを Compaction で置き換えた後に停止し、再生で二重に導入されないこと。
+- §5.7 の停止点の表のすべてで停止し、§3.3 の規則が正しい基底と末尾を選ぶこと。特に、Converge の記録の直後、prune の各削除の直後、同じ物理状態のまま WAL にだけ commit を追加した後を含める。正常に収束したコンテナを別のディレクトリへ単体でコピーして開き、全件と論理差分ログを照合すること。
+- Changefeed の有効なカーソルを保持したまま、変更 → 収束 → WAL の退役 → 単体コピー → 再開を行い、カーソル以降の差分が順序とトランザクション境界を保って得られること。
+- 削除マーカーを除去する Compaction で、出力が 0 件になる場合と、除去したキーが出力の範囲の外にある場合に、計画後・確定前に古い版を含むファイルが加わる順序を注入し、確定が拒否されること。
+- 永続的な保持者を持つ DB を強制終了し、再オープン時に保持者の復元より前に回収が始まらないこと。`gc_safe_point` より古い `hold` と `begin_at` が拒否されること。
 - v0.8.x の各形式（§5.5.2 の表）の fixture を開き、旧版の読み手と同じ内容が読めること。判別できない fixture では、ファイルを消さずに open が失敗すること。
 - ファイル記述子の上限を下げた状態で open し、成功した場合は全キーが読めること、読めない場合はエラーになること。
 
@@ -656,35 +857,125 @@ pub struct DerivedCacheKey {
 
 ### 13.3 破損検出（M1）
 
-M1 の失敗原因は仮説の段階なので、次の 4 つを別々に観測する試験で切り分ける。
+M1 の失敗原因は仮説の段階なので、次の観測を別々に行う試験で切り分ける。正常な対照で読んだブロックがキャッシュに残ると、破損させた後もディスクを読まずに正常な結果を返せるので、対照と破損は**独立したコピー**で行う。
 
-1. 固定したキーについて、L1 の診断 API で、それを含むファイル番号とブロックを特定する。
-2. ブロックキャッシュと TableCache を空にする。
-3. 正常な状態で、そのキーを読めること（対照）。
-4. 特定したブロックのバイトを破損させ、(a) 走査がそのブロックに到達したこと、(b) CRC エラーが返ること、(c) 走査が早期に止まってブロックに到達しない場合は、それが到達しなかったこととして区別して報告されること、をそれぞれ確認する。
+1. 同じ fixture から 2 つのコピー A、B を作る。
+2. A で、固定したキーについて L1 の診断 API からファイル番号・ブロック・オフセットを特定し、正常に読めることを確かめる（対照）。
+3. B を、A とは別のプロセスで開く前に、特定したオフセットのバイトを破損させる。
+4. B を開いてキーを読み、`FaultInjectingFs` の読み取り記録と CRC 検査の計数で、(a) 対象オフセットの実際の read が起きたこと、(b) CRC エラーが返ること、(c) 走査が早期に止まって対象に到達しなかった場合は、それが到達しなかったこととして区別して報告されること、をそれぞれ確認する。
 
 ### 13.4 性能計測
 
 - 比べるのは 3 つ: 公開版 v0.8.17、#920 の実装（`77cb4b6b`）、本設計による再実装。同じビルド条件（release、同じ Rust のバージョンと機能フラグ）、同じデータ、L7 の公開 API だけを使い、各文の結果の値と件数を正解集合とすべて照合する。
 - 旧版データの生成は計測とは別の手順にし、各版が自分の形式で開く。移行の進み具合はジョブ状態で判定する。
-- 用途ごとの指標:
+- 用途ごとの指標と、退行の向き:
 
-| 用途 | 指標 |
-|---|---|
-| 点検索 | p50 / p99、TableCache のロック待ち、ファイルの再オープン回数 |
-| 範囲走査・降順 LIMIT | rows/s、マージするファイル数、pin の保持時間 |
-| 列検索 | 枝刈りしたセグメント数、読み取りバイト数 |
-| 全文検索 | posting の読み取り数、上位の順位の一致 |
-| ベクトル検索 | 世代更新後の再ロード時間、recall@10 |
-| 大きなトランザクション | overflow の書き込みバイト数、commit の p99 |
-| 一括投入 | rows/s、二重書き・索引・版記録の同期回数 |
+| 用途 | 指標 | 退行の向き | 1 回の計測（run）内の観測数 |
+|---|---|---|---|
+| 点検索 | p50 / p99 の遅延 | 大きいほど悪い | 100,000 回の検索 |
+| 範囲走査・降順 LIMIT | rows/s、p99 の遅延 | rows/s は小さいほど悪い、遅延は大きいほど悪い | 1,000 回の走査 |
+| 列検索 | 1 問合せの時間、読み取りバイト数 | 大きいほど悪い | 100 回の問合せ |
+| 全文検索 | p50 / p99 の遅延、上位の順位の一致 | 遅延は大きいほど悪い、一致は 100% 必須 | 10,000 回の検索 |
+| ベクトル検索 | p50 / p99 の遅延、recall@10、世代更新後の再ロード時間 | 遅延・時間は大きいほど悪い、recall は小さいほど悪い | 10,000 回の検索 |
+| 大きなトランザクション | commit の時間 | 大きいほど悪い | 1（1 run 1 回） |
+| 一括投入 | rows/s | 小さいほど悪い | 1（1 run 1 回） |
 
 - 状態を分けて測る: 新規作成、移行中、移行後 / cold、warm / 単独、並行負荷あり、長い読み取りの保持あり。
-- 反復は、準備 3 回の後に 10 回測り、中央値と p99 を報告する。許容幅は事前に固定する: 再実装の中央値は、どの用途でも #920 の中央値から 5% 以内、p99 は 10% 以内とし、v0.8.17 より遅くならないこと。これを超える用途があれば、その用途の配置（§12）を直すまで #920 をマージしない。
+- **反復と集計。** 10 回の run は互いに独立したプロセスで、準備 3 回の後に行う。分位点（p50 / p99）は各 run の中の観測から求め、10 run の値の中央値と、ブートストラップによる 95% 信頼区間を報告する。1 run の観測数が 1,000 未満の用途では p99 を判定に使わない（保留とする）。1 run 1 回の用途は 10 run の中央値と最小・最大だけを報告する。
+- **許容幅。** 退行の向きに対して、再実装の中央値が #920 の中央値から 5% 以内、判定に使える p99 は 10% 以内であり、どちらも v0.8.17 より悪くないこと。信頼区間が許容幅の境界をまたぐ場合は合格にも不合格にもせず保留とし、run を増やして測り直す。許容幅を超える用途があれば、その用途の配置（§12）を直すまで #920 をマージしない。
 
 ### 13.5 品質ゲート
 
 - 該当モジュールを含むすべての機能構成で、MSRV と最新の安定版 Rust の両方で `cargo clippy -- -D warnings` を通す。
+
+### 13.6 規則に対する最悪の割り込み手順
+
+r2 の再レビューの Blocker と High について、r3 の規則を守ったうえで考えられる最悪の実行順を時刻順に並べ、望ましくない結果が起きないことを示す。
+
+**W1 取り込みファイルの回復（Blocker）**
+
+1. txn T が取り込みファイル F を staging 名で書く。F は T の `pending_outputs` にある（§5.3 手順 1）。
+2. T の commit 記録（`commit_lsn = 100`、`FileIngest F`）が同期される。
+3. Ingest の Edit の前に強制終了する。
+4. 再オープン: 基底の版を復元する。F は版にない。
+5. WAL の `flushed_lsn` より後を読み、`FileIngest F`（100 > `max_ingest_lsn`）を見つけ、F を Pending にする（§5.5.1 手順 3）。
+6. 再生で F を導入し、`max_ingest_lsn = 100` を同期する（手順 5）。
+7. 状態分類と削除は手順 6 で初めて行われ、F は Live なので消えない。
+
+変形: F を導入した後、Compaction が F を G に置き換えて F を削除し、Flush の前に停止する。WAL には lsn 100 の記録が残るが、版の `max_ingest_lsn = 100` なので再生は何も導入しない。F が今ないことは判断に使わない。
+
+**W2 単一ファイルの正本（Blocker）**
+
+1. 物理状態 10、`flushed_lsn = 500`。収束でコンテナを `phys_seq = 10` として公開し、親ディレクトリを同期する（原子点。`C = 10`）。
+2. サイドカーに Converge の記録を追記する。`phys_seq` は 10 のまま（`S = 10`）。
+3. commit が lsn 501〜510 を WAL に書く。物理状態は変わらない。
+4. 強制終了する。
+5. 再オープン: `S = C = 10` なのでコンテナが基底。WAL の 500 より後（501〜510）をすべて再生する。
+
+変形 1（prune 中）: commit を止め、Flush で物理状態 11（`flushed_lsn = 510`）、収束でコンテナを 11 として公開、`flushed_lsn` と WAL の最後（510）の一致を照合した後、`lsm.wal` を削除した直後に停止する。コンテナが基底で、再生すべき記録は照合済みでない。manifest を削除した直後に停止しても同じ。
+
+変形 2: 公開の後、Converge の記録の前に停止する。`S = C` でコンテナが基底になり、サイドカーの古いセクション参照は使われない。収束中は物理変更の経路を収束が占有しているので、公開と Converge の記録の間にサイドカーの物理状態が進むことはない。
+
+**W3 削除マーカー（Blocker）**
+
+1. MemTable M1 に `k@30`、M2 に削除マーカー `k@50` がある（M1 が古い）。
+2. FIFO の規則で、M1 の Flush（SST U、`k@30` を含む）が導入されるまで、M2 の Flush（SST T）は導入されない。
+3. Compaction の計画（基準 `phys_seq = 20`）は入力 {T}。入力以外の U が `k` を含むので、削除マーカーは残す（条件 2）。
+4. 並行して U を含む Compaction が V を出力し、`phys_seq = 21` で導入する。
+5. 手順 3 の Compaction の確定時、`phys_seq = 20` 以降に加わった V のキー範囲が入力 T のキー範囲と重なり、`smallest_ts <= 50` なので、確定を拒否する（§5.2 手順 3）。出力が空でも、`k` が出力の範囲外でも、入力の範囲で調べるので同じ。
+
+M1 が M2 より後に導入される順序は FIFO の検証で起きない。`k@30` を MemTable に持つ M3 が M2 より新しいことも、commit 順の採番で起きない。WAL の再生で `k@30` が戻ることは、`commit_lsn(k@30) < commit_lsn(k@50) <= flushed_lsn` なので起きない。
+
+**W4 Changefeed の再開（Blocker）**
+
+1. Changefeed のカーソルが A（`commit_ts = 100`）で、保持者として 100 を宣言している（永続）。
+2. B（110）と C（120）が commit される。それぞれの差分が `__changelog__/110`、`__changelog__/120` に、commit と同じ確定点で書かれる。
+3. Flush と収束で WAL を `flushed_lsn` まで退役させ、prune して単体コンテナにする。
+4. コンテナを別の場所にコピーして開く。保持者を復元してから回収が始まるので、`changelog_floor = 100` が守られる。
+5. カーソル 100 から `__changelog__/` を読むと、B と C が commit 順に、1 エントリ 1 トランザクションの境界つきで得られる。
+
+保持の上限を超えた場合、所有者が gap を永続化してから保持者を外す。購読者はカーソルの位置で gap を受け取り、欠けた差分を黙って飛ばすことはない。
+
+**W5 保持の解除（High）**
+
+1. 分散 txn D が prepare 済みで、時刻 200 を保持している。
+2. 保持の上限を超える。D は `DistributedTxn` なので期限では外れない。L2 は警告を出し、新しい書き込みを制限する。
+3. 調停者が abort を決めて永続化した後、`release(D, TxnResolved)` が通る。決定キーが確定していなければ拒否する。
+4. 別の要求が `hold(150)` または `begin_at(150)` を試みる。`gc_safe_point = 180` なら、比較と登録が同じロックの下なので拒否される。
+5. 再起動直後に回収が走ることはない。保持者の復元が終わるまで `authorize_gc` は前回の永続値を返す。
+
+**W6 follower の適用待ち（High）**
+
+1. 先行 commit が Range 7 の index 30 で適用される予定。follower の適用位置は 29。
+2. 読み手が `begin_at(read_ts, [{range 7, epoch 3, min_applied_index 30}])` を呼ぶ。
+3. L2 は `visible_ts` 時点の適用位置（29）を、SuperVersion の取得と同じロックの下で読み、`NotYetApplied` を返す。上位は待つ。
+4. その間に配置が変わり epoch が 4 になると、`EpochMismatch` を返す。上位は経路を引き直す。index の数値だけを比べることはない。
+
+**W7 移行の所有者（High）**
+
+1. 所有者 A（token 5）がバッチを始め、所有者キーを読み取り集合に入れる。
+2. lease が B に移り、所有者キーに token 6 が時刻 300 で書かれる。表の世代は G1 のまま。
+3. A のバッチの commit（時刻 310）は、読み取り後に所有者キーが書かれているので競合になる。段階の変更も同じ。
+
+**W8 再送要求（High）**
+
+1. 要求 R の初回が応答を失い、クライアントが再送する。初回の実行がまだ commit されていない。
+2. 初回と再送がどちらも `__requests__/R` を「なし」と読み、どちらも書き込み集合に入れる。
+3. 先に commit した方だけが確定する。後の方は、読んだ後に同じキーが書かれているので競合になる。
+4. 再試行した方は記録を読み、`payload_hash` が一致すれば記録した結果を返す。変更は 1 回だけ確定する。
+
+**W9 正規の CommitDelta（High）**
+
+1. txn が行 x を INSERT → UPDATE → DELETE し、行 y を UPDATE し、表 t に列を追加する。
+2. L4 は x の before（なし）と after（なし）からエントリを出さない。y は before と after の 1 件、DDL は文の順に 1 件を出す。
+3. 一括投入では、取り込む範囲の既存の行を読み取り集合に入れて before を得る。ファイルの番号と範囲だけから差分を作らない。
+4. L2 はこれを 1 エントリとして commit と同じ確定点で書く。スナップショットの差（commit 前後の `ReadView` の差）と一致することを §13.2 で照合する。
+
+**W10 可視性（High）**
+
+1. commit_ts 20 の commit が WAL に同期され、MemTable への適用中に失敗する。
+2. `visible_ts` は 10 のまま進まない。`read_ts = 10` の読み手は commit_ts 20 の版を見ない（`20 <= 10` が偽）。
+3. L2 は停止状態になり、以降の commit を受け付けない。再オープンで WAL を再生し、commit_ts 20 を含む状態に揃える。呼び出し元は結果不明を受け取り、要求記録で結果を確かめられる。
 
 ## 14. 決定事項
 
@@ -692,14 +983,19 @@ M1 の失敗原因は仮説の段階なので、次の 4 つを別々に観測�
 |---|---|---|---|
 | 1 | 確定点 | 論理変更は L2 の commit 記録、物理変更は L1 の版記録。物理変更は論理内容を変えない | r1 は両方が可視性を決めており、取り込みや索引の途中状態が見えた。RocksDB も、取り込みファイルの可視性は seqno（WAL 側）で、MANIFEST はファイル集合だけを持つ |
 | 2 | 版記録 | `VersionEdit` の追記列。`CURRENT` は manifest 名だけを指し、切り替え時だけ書く | RocksDB、Pebble と同じ。Edit ごとに `CURRENT` を書く方式は、Edit とポインタの間の停止、失敗した Edit の巻き込みを規定する必要があり、同期回数も増える |
-| 3 | 単一ファイルの Compaction | 運転中はサイドカー、収束で `.alopex` へ書く現行方式を維持し、正本は通番で決める | セクション置換型の Compaction は空き領域管理という別の不変条件を持ち込むため、本書の範囲外とする |
-| 4 | 行配置の移行方式 | 新しい物理 ID + 段階をスキーマ世代として commit + バックフィル + `retention_floor` 後の回収 | TiDB の物理 ID と DDL reorg、F1 の中間状態と同じ。同じ物理キー空間での付け替えは旧世代の読み手と衝突する |
+| 3 | 単一ファイルの Compaction | 運転中はサイドカー、収束で `.alopex` へ書く現行方式を維持し、正本は物理状態の通番と論理履歴の位置で決める（§3.3） | セクション置換型の Compaction は空き領域管理という別の不変条件を持ち込むため、本書の範囲外とする |
+| 4 | 行配置の移行方式 | 新しい物理 ID + 段階をスキーマ世代として commit + バックフィル + `gc_safe_point` 後の回収 | TiDB の物理 ID と DDL reorg、F1 の中間状態と同じ。同じ物理キー空間での付け替えは旧世代の読み手と衝突する |
 | 5 | スキーマ世代の検証 | 表ごとの世代キーを、依存した表について読み取り集合に入れる | 検証と commit が同じ直列化区間になり、0 件更新も検証できる。別の検証フックを持たずに済む |
-| 6 | 保持 | `RetentionRegistry` に保持者を登録し、L2 が `retention_floor` を一か所で計算する | v0.9 の Changefeed、分散トランザクション、Range 複製が同じ仕組みに載る。読み手がいないときに下限が現在時刻まで進んで履歴を失うことがない |
+| 6 | 保持 | `RetentionRegistry` に保持者を登録し、L2 が保持の対象ごとの下限（`mvcc_floor`、`changelog_floor`）と `gc_safe_point` を一か所で計算する | v0.9 の Changefeed、分散トランザクション、Range 複製が同じ仕組みに載る。読み手がいないときに下限が現在時刻まで進んで履歴を失うことがない |
 | 7 | ファイル操作境界 | L1 内部の `LsmFs` trait が名前の耐久化まで保証する | 本番と故障注入で同じコードを通せる。現行コードにはファイル操作の抽象がないため新設する |
 | 8 | 互換の対象 | 公開版（v0.8.17 以前）の形式だけ。#920 の未公開ブランチが書いた `int_pk` / `int_pk_migrating` は対象外 | 互換の約束は公開版で保存したデータに対するもの。未公開ブランチの形式を残すと、旧配置と同じ物理キー空間での付け替えが再び必要になる |
 | 9 | カタログ解決のコスト | 世代をキーにした共有キャッシュ + `SchemaSnapshot` は表ごとに初回だけ解決 | キャッシュに当たれば追加コストは世代の比較 1 回、という見込みは仮説で、§13.4 の三者比較で確認する |
 | 10 | 同期 API と移行 | 移行と保守は背景ワーカー。同期 API は時間枠でバッチを実行しない | 1 回の同期 I/O で枠を超えうるため、枠では最大時間を保証できない |
+| 11 | 削除と退役 | 消せるものごとに「まだ要る」と表明する持ち主を列挙し、すべての表明が外れたときだけ消す。リカバリは再生の後にだけ消す | r2 の Blocker はすべて、持ち主の同意なしに消したことから出た。RocksDB の obsolete file の判定と `min_log_number_to_keep`、Pebble の WAL の回収と同じ形 |
+| 12 | 正本の判定 | 物理状態の通番と論理履歴の位置を分け、基底を選んでから末尾を再生する | 物理状態を変えない記録（収束の確認、WAL だけの commit）で判定が崩れないようにする |
+| 13 | 差分の履歴 | 論理差分ログを commit と同じ確定点で KV に書き、Changefeed の保持者で回収を止める | WAL に依存すると、収束や退役で再開に必要な履歴が失われる。KV にあればコンテナに入る |
+| 14 | 保持の解除 | 保持者の種別ごとに解除できる者と証拠を決め、`gc_safe_point` は永続化して単調にする | Changefeed の gap と、分散 txn の解決は意味が違う。下限が過去に戻ると回収済みの版を読もうとする |
+| 15 | 可視性の公開 | `commit_ts <= read_ts`、`visible_ts` は適用の後に進め、結果不明なら停止して再生で揃える | 同期後の適用失敗で部分状態を見せないため |
 
 ## 15. 参考実装
 
@@ -735,12 +1031,12 @@ M1 の失敗原因は仮説の段階なので、次の 4 つを別々に観測�
 
 ## 18. 実装順
 
-1. L1: `LsmFs`（耐久化を含む）、版記録と `CURRENT`、物理変更の確定手順、正本の規則、旧形式からの取り込み、TableCache。B1・B3 と §13.1。
-2. L2: commit パイプライン、`ReadView` と SuperVersion、`RetentionRegistry`、取り込みの確定。§13.1 の取り込みと §13.2 の pin。
+1. L1: `LsmFs`（耐久化を含む）、版記録と `CURRENT`、物理変更の確定手順、ファイル状態分類と `pending_outputs`、リカバリの順序、正本の規則と収束・prune、旧形式からの取り込み、TableCache。B1・B3 と §13.1。
+2. L2: commit パイプラインと `visible_ts`、`ReadView` と SuperVersion、`RetentionRegistry` と `gc_safe_point`、取り込みの確定、論理差分ログ、要求記録。§13.1 の取り込み・保持者と §13.2 の pin。
 3. L3: 表ごとの世代キー、物理 ID、`SchemaSnapshot` と依存の登録。B2。
-4. L4: `RowCodec`、`KeyAccessPlan`、直接呼び出しの削除。B5。
+4. L4: `RowCodec`、`KeyAccessPlan`、論理差分の正規形、直接呼び出しの削除。B5。
 5. L5: 共有キャッシュの公開条件と物理インデックス ID。B4。
-6. L6: 移行ジョブ（世代による段階）と保守ワーカー、同期 API からの切り離し。High。
+6. L6: 移行ジョブ（世代による段階と commit 条件）と保守ワーカー、同期 API からの切り離し。High。
 7. §13.3 の破損検出試験で M1 の原因を確定し、§13.4 の三者比較で #920 の性能を確認する。M2・Low。
 
 ### 参照ファイル一覧
