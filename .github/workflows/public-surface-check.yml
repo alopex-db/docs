@@ -35,8 +35,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         working-directory: scripts/performance
         run: python3 -B -m unittest -v test_dataframe_observation
-      - name: Check storage boundary design rules (exhaustive small state model)
+      - name: Check storage boundary design rules (exhaustive small state model, lock protocol)
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         working-directory: scripts/verification
-        run: python3 -B -m unittest -v test_storage_boundaries_model
+        run: python3 -B -m unittest -v test_storage_boundaries_model test_lock_protocol
