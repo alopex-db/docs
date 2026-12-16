@@ -1,38 +1,44 @@
-"""Exhaustive checks of the r8 rules in design/storage-layer-boundaries-design.md.
+"""Exhaustive checks of the r9 rules in design/storage-layer-boundaries-design.md.
 
 Every scenario is explored under the r8 rules and must have no counterexample.
 Each rule is switched off in turn and the scenario tied to it must break the
 invariant the rule protects, so the model is shown to find the failure the
-rule prevents. Every invariant is fed a bad input (negative control). Every row
-the model prints must be a row of the design's section 5.9 tables and must be
-reached with a kill (K) and a power loss (P) right after it, and rows with an
-fsync with a failed fsync (W). Fixed traces from section 13.6 (W25-W30) are
-replayed with the exact power-loss outcome, and crafted disks check the
-recovery errors (MissingWal, CorruptWal, TailBelowIngest).
+rule prevents. This shows that the exploration detects each failure; it does
+not prove that no other rule would do. Every invariant is fed a bad input
+(negative control). Every row the model prints must be a row of the design's
+section 5.9 tables and must be reached with a kill (K) and a power loss (P)
+right after it, and every fsync call in SYNC_IDS (file and directory) with a
+failed fsync (W). Fixed traces from section 13.6 (W25-W30) are replayed with the
+exact power-loss outcome, and crafted disks check the recovery errors
+(MissingWal, CorruptWal, TailBelowIngest), the WAL tail rule and the legacy
+selection.
 """
 
 import os
 import re
 import unittest
 
-from storage_boundaries_model import (ALL_STEPS, PARENT, R8_RULES, RULE_CHECKS,
-                                      RULES, SCENARIOS, STEP_IDS, SYNC_STEPS,
-                                      X0, RecoveryError, child, d_create,
-                                      d_dsync, d_fsync, d_mkdir, explore,
+from storage_boundaries_model import (ALL_STEPS, FORBIDDEN, PARENT, DESIGN_RULES,
+                                      RULE_CHECKS, RULES, SCENARIOS, STEP_IDS,
+                                      SYNC_IDS, TORN_REC, X0, X8, XD, XD0,
+                                      RecoveryError, child, d_create, d_dsync,
+                                      d_fsync, d_mkdir, explore,
                                       inv_acked_visible, inv_close_final,
                                       inv_close_leaves_x, inv_dest_single_root,
-                                      inv_export_complete,
+                                      inv_durable_visible, inv_export_complete,
                                       inv_export_reads_pinned,
-                                      inv_ingest_complete,
+                                      inv_ingest_complete, inv_record_atomic,
                                       inv_recovery_succeeds,
-                                      inv_ro_observed_durable, new_disk, read,
-                                      recover, replay, ro_observe, vdirs)
+                                      inv_ro_observed_durable,
+                                      inv_unselected_absent, new_disk,
+                                      origin_rows, power_loss, read, recover, replay,
+                                      ro_observe, selected, shown, vdirs)
 
 DESIGN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
                       "design", "storage-layer-boundaries-design.md")
 
 OPEN = "Op1 Op1 Op2 Op2 Op2 Op3 Op3 Op3 Op4 Op5 Op5 Op6 Op6".split()
-RECOVER = "Rc5 Rc5 Vp1 Vp1 Vp2 Vp3 Vp4 Rc7 Rc7".split()
+RECOVER = "Rc6 Rc6 Vp1 Vp1 Vp2 Vp3 Vp4 Rc7 Rc7".split()
 CLOSE = "Tx2 Tx3 Cl1 Cl2 Cl3 Cl4".split()
 INGEST = "In2 In2 In4 In4 Vp1 Vp1 Vp2".split()
 
@@ -52,11 +58,11 @@ def names(st):
     return sorted(vdirs(st["disk"])[PARENT])
 
 
-class R8Rules(unittest.TestCase):
-    def test_no_counterexample_under_r8_rules(self):
+class DesignRules(unittest.TestCase):
+    def test_no_counterexample_under_the_design_rules(self):
         for name in SCENARIOS:
             with self.subTest(scenario=name):
-                states, cex = explore(name, R8_RULES)
+                states, cex = explore(name, DESIGN_RULES)
                 self.assertIsNone(cex, "%s: %s" % (name, cex))
                 self.assertGreater(states, 100)
 
@@ -64,20 +70,37 @@ class R8Rules(unittest.TestCase):
         self.assertEqual(set(RULE_CHECKS), set(RULES))
         for rule, (scenario, invariant) in RULE_CHECKS.items():
             with self.subTest(rule=rule):
-                _, cex = explore(scenario, R8_RULES - {rule})
+                _, cex = explore(scenario, DESIGN_RULES - {rule})
                 self.assertIsNotNone(cex, "%s off: %s found nothing" % (rule, scenario))
                 self.assertEqual(cex[0], invariant, cex)
+
+    def test_poison_counterexample_is_a_later_ack(self):
+        # Without A9 the failed request is still not acknowledged; the process
+        # goes on, a later request on the same segment is acknowledged, and a
+        # power loss takes it (section 13.6).
+        _, cex = explore("wbfail", DESIGN_RULES - {"poison"})
+        steps = shown(cex[2])
+        w = steps.index("Tx3!W")
+        self.assertEqual(steps[w + 1:w + 4], ["Tx2", "Tx3", "P"])
+        self.assertEqual(cex[1], "acknowledged ['r0b'] not visible")
+
+    def test_forbidden_rows_are_named_per_scenario(self):
+        self.assertEqual(set(FORBIDDEN) - set(SCENARIOS), set())
+        for name, rows in FORBIDDEN.items():
+            self.assertFalse(set(rows) & set(SCENARIOS[name][1]))
 
 
 class Reach(unittest.TestCase):
     def test_every_row_is_hit_by_each_fault(self):
         reach = set()
         for name in SCENARIOS:
-            explore(name, R8_RULES, reach)
+            explore(name, DESIGN_RULES, reach)
         for step in sorted(ALL_STEPS):
-            need = {"K", "P"} | ({"W"} if step in SYNC_STEPS else set())
+            need = {"K", "P"} | {w for s, w in SYNC_IDS if s == step}
             with self.subTest(step=step):
                 self.assertLessEqual(need, {f for s, f in reach if s == step})
+        # Every fsync call is listed, and nothing else fails.
+        self.assertEqual({x for x in reach if x[1].startswith("W")}, set(SYNC_IDS))
 
 
 class Invariants(unittest.TestCase):
@@ -102,10 +125,24 @@ class Invariants(unittest.TestCase):
         self.assertIsNotNone(inv_export_complete(want, None))
         self.assertIsNotNone(inv_export_complete(want, ("X", "E", None, (), "E1")))
         self.assertIsNotNone(inv_export_complete(want, ("X", "E", None, ("a", "r1"), "E1")))
-        self.assertIsNotNone(inv_export_complete(want, ("X", "E", None, ("a",), "E2")))
-        self.assertIsNone(inv_export_complete(want, ("X", "E", None, ("a",), "E1")))
+        self.assertIsNotNone(inv_export_complete(want, ("X", "E", None, ("a", "r0"), "E2")))
+        # A part of the pinned state is not an export of it (r9).
+        self.assertIsNotNone(inv_export_complete(want, ("X", "E", None, ("a",), "E1")))
         self.assertIsNone(inv_export_complete(want, ("X", "E", None, ("a", "r0"), "E1")))
         self.assertIsNone(inv_export_complete(None, None))
+
+    def test_durable_visible(self):
+        self.assertIsNotNone(inv_durable_visible(("i1", "u1"), ("a",)))
+        self.assertIsNone(inv_durable_visible(("r0",), ("a", "r0")))
+
+    def test_record_atomic(self):
+        self.assertIsNotNone(inv_record_atomic((("i1", "u1"),), ("a", "i1")))
+        self.assertIsNone(inv_record_atomic((("i1", "u1"),), ("a",)))
+        self.assertIsNone(inv_record_atomic((("i1", "u1"),), ("a", "i1", "u1")))
+
+    def test_unselected_absent(self):
+        self.assertIsNotNone(inv_unselected_absent(("a",), ("a", "b")))
+        self.assertIsNone(inv_unselected_absent(("a",), ("b", "c")))
 
     def test_close_leaves_x(self):
         x = ("X", "U", "R0", ("a", "r0"))
@@ -167,9 +204,16 @@ class Replay(unittest.TestCase):
                          ("X", "U", "R0", ("a", "r0")))
 
     def test_w28_power_loss_during_cl7(self):
-        trace = OPEN + RECOVER + CLOSE + "Cl5 Cl5 Cl6 Cl6 Cl7".split() + [lost("-retire:")]
+        # P keeps some of the unlinks inside the retire dir and loses others.
+        def partial(label):
+            if not label.startswith("P[lost "):
+                return False
+            return sorted(label[len("P[lost "):].split("]")[0].split(", ")) == \
+                ["-retire:base", "-retire:w2"]
+        trace = OPEN + RECOVER + CLOSE + "Cl5 Cl5 Cl6 Cl6 Cl7".split() + [partial]
         st0 = self.go("open-close", trace, finish=False)
         self.assertEqual(names(st0), ["X", "retire"])
+        self.assertEqual(sorted(vdirs(st0["disk"])[child(st0["disk"], "retire")]), ["base", "w2"])
         st = self.go("open-close", trace)
         self.assertEqual(st["proc"]["run_id"], "R1")
         self.assertNotIn("retire", names(st))
@@ -192,9 +236,11 @@ class Replay(unittest.TestCase):
                 self.assertEqual(read(st["disk"], PARENT, "X")[3], ("a", "i1", "u1"))
 
     def test_w26_recovery_stops(self):
-        # A kill after Rc5 (new segment durable, version not switched) and a kill
-        # after Vp4 (version switched, garbage not removed) both recover.
-        for tail in (["Rc5", "Rc5", "K"], ["Rc5", "Rc5", "Vp1", "Vp1", "Vp2", "Vp3", "Vp4", "K"]):
+        # A kill after Rc6 (new segment durable, version not switched), two such
+        # kills in a row, and a kill after Vp4 (version switched, garbage not
+        # removed) all recover. The torn-record cases are in CraftedRecovery.
+        for tail in (["Rc6", "Rc6", "K"], ["Rc6", "Rc6", "K", "Rc6", "Rc6", "K"],
+                     ["Rc6", "Rc6", "Vp1", "Vp1", "Vp2", "Vp3", "Vp4", "K"]):
             with self.subTest(tail=tail):
                 st = self.go("open-close", OPEN + tail)
                 self.assertEqual(st["proc"]["phase"], "stop")
@@ -221,13 +267,24 @@ class Replay(unittest.TestCase):
         self.assertEqual(st["ghost"]["outcome"], "Closed")
         self.assertEqual(st["proc"]["phase"], "closed")
 
-    def test_export_link_stop_between_link_and_unlink(self):
-        keep_all = lambda label: label.startswith("P") and not label.startswith("P[lost")
-        trace = OPEN + RECOVER + "Ex1 Ex2 Ex3 Ex4".split() + [keep_all]
-        st = self.go("export-link", trace, finish=False)
+    def test_export_publish_has_two_outcomes(self):
+        # Ex4 is one rename: after P either the export is at the destination
+        # or the temporary file is still there, never both (r9, no link).
+        trace = OPEN + RECOVER + "Ex1 Ex2 Ex3 Ex4".split()
+        st = self.go("export", trace + [kept("dtmp>P:dest")], finish=False)
         self.assertEqual(st["ghost"]["outcome"], "Unknown")
         self.assertEqual(read(st["disk"], PARENT, "dest"), ("X", "E", None, ("a",), "E1"))
+        self.assertNotIn("dtmp", names(st))
+        def rename_lost_link_kept(label):
+            return lost("dtmp>P:dest")(label) and "+P:dtmp" not in label.split("]")[0]
+        st = self.go("export", trace + [rename_lost_link_kept], finish=False)
+        self.assertNotIn("dest", names(st))
         self.assertIn("dtmp", names(st))
+        # No power-loss outcome has both names.
+        _, st = replay("export", trace, finish=False)
+        for label, disk in power_loss(st["disk"]):
+            with self.subTest(p=label):
+                self.assertFalse({"dest", "dtmp"} <= set(vdirs(disk)[PARENT]))
 
     def test_unknown_label_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -237,32 +294,70 @@ class Replay(unittest.TestCase):
 def craft(files, ver):
     disk = new_disk()
     run = d_mkdir(disk, PARENT, "run")
-    for name, content in [("CURRENT", ("CUR", ver[1])), ("v%d" % ver[1], ver), ("base", X0)] + files:
+    moved = [(n, o) for n, o in zip(("base", "legacy"), ver[3]) if o is not None]
+    for name, content in [("CURRENT", ("CUR", ver[1])), ("v%d" % ver[1], ver)] + moved + files:
         d_fsync(disk, d_create(disk, run, name, content))
     d_dsync(disk, run)
     d_dsync(disk, PARENT)
     return disk
 
 
-def version(floor, flushed, maxing, files=()):
-    return ("V", 2, "R0", (X0, None), tuple(files), floor, flushed, maxing)
+def version(floor, flushed, maxing, files=(), origin=(X0, None)):
+    return ("V", 2, "R0", origin, tuple(files), floor, flushed, maxing)
+
+
+def row(lsn, name):
+    return ("row", lsn, name)
 
 
 class CraftedRecovery(unittest.TestCase):
-    def kind(self, disk, rules=R8_RULES):
+    def kind(self, disk, rules=DESIGN_RULES):
         with self.assertRaises(RecoveryError) as cm:
             recover(disk, rules)
         return cm.exception.kind
 
     def test_no_segment_from_floor(self):
         self.assertEqual(self.kind(craft([("w1", ())], version(2, 0, 0))), "MissingWal")
+        # The floor segment itself is missing although a later one has records.
+        self.assertEqual(self.kind(craft([("w3", (row(1, "r0"),))], version(2, 0, 0))),
+                         "MissingWal")
+
+    def test_segment_numbers_without_gap(self):
+        self.assertEqual(self.kind(craft([("w2", ()), ("w4", (row(1, "r0"),))],
+                                         version(2, 0, 0))), "CorruptWal")
+        # A missing record inside the numbers (a lost segment) is caught by the
+        # record numbers.
+        self.assertEqual(self.kind(craft([("w2", (row(1, "r0"),)), ("w3", ()), ("w4", (row(3, "r2"),))],
+                                         version(2, 0, 0))), "CorruptWal")
 
     def test_incomplete_header_only_at_the_end(self):
-        self.assertEqual(self.kind(craft([("w2", None), ("w3", (("row", 1, "r0"),))],
+        self.assertEqual(self.kind(craft([("w2", None), ("w3", (row(1, "r0"),))],
                                          version(2, 0, 0))), "CorruptWal")
-        res = recover(craft([("w2", (("row", 1, "r0"),)), ("w3", None)], version(2, 0, 0)), R8_RULES)
+        res = recover(craft([("w2", (row(1, "r0"),)), ("w3", None)], version(2, 0, 0)), DESIGN_RULES)
         self.assertEqual(res["rows"], ("a", "r0"))
-        self.assertEqual(res["m"], 4)
+        # The orphan w3 is overwritten as the new segment.
+        self.assertEqual(res["m"], 3)
+
+    def test_torn_tail_survives_repeated_stops(self):
+        # w2 ends with 106 and a torn 107; earlier recoveries stopped after
+        # making empty segments w3 and w4 (and one with an incomplete header).
+        recs = tuple(row(i, "r%d" % i) for i in range(1, 107)) + (TORN_REC,)
+        for later in ([("w3", ())], [("w3", ()), ("w4", ())], [("w3", ()), ("w4", None)]):
+            with self.subTest(later=[n for n, _ in later]):
+                res = recover(craft([("w2", recs)] + later, version(2, 0, 0)), DESIGN_RULES)
+                self.assertEqual(res["last"], 106)
+                self.assertEqual(res["m"], 3)
+        # A later segment with records means the torn record was not the end.
+        self.assertEqual(self.kind(craft([("w2", recs), ("w3", ()), ("w4", (row(107, "x"),))],
+                                         version(2, 0, 0))), "CorruptWal")
+        self.assertEqual(self.kind(craft([("w2", (row(1, "r0"), TORN_REC, row(2, "r1")))],
+                                         version(2, 0, 0))), "CorruptWal")
+
+    def test_empty_recovery_keeps_version_values(self):
+        res = recover(craft([("w2", ())], version(2, 5, 5)), DESIGN_RULES)
+        self.assertEqual(res["ver"][5:], (3, 5, 5))
+        res = recover(craft([("w2", (row(6, "r6"),))], version(2, 5, 5)), DESIGN_RULES)
+        self.assertEqual(res["ver"][6:], (6, 5))
 
     def test_records_must_be_contiguous(self):
         self.assertEqual(self.kind(craft([("w2", (("row", 1, "r0"), ("row", 3, "r1")))],
@@ -276,16 +371,28 @@ class CraftedRecovery(unittest.TestCase):
     def test_installed_ingest_needs_no_original(self):
         c1 = ("c1", ("S", ("i1",)))
         disk = craft([("w2", (("ing", 1, "f1", ("i1",), ("u1",)),)), c1], version(2, 0, 1, [c1]))
-        self.assertEqual(recover(disk, R8_RULES)["rows"], ("a", "i1", "u1"))
-        self.assertEqual(self.kind(disk, R8_RULES - {"installed_skips_file"}), "MissingFile")
+        self.assertEqual(recover(disk, DESIGN_RULES)["rows"], ("a", "i1", "u1"))
+        self.assertEqual(self.kind(disk, DESIGN_RULES - {"installed_skips_file"}), "MissingFile")
+
+    def test_legacy_selection(self):
+        # X.d with a WAL, or X.d alone, is selected; X.d without a WAL beside X is not.
+        self.assertEqual(selected((X8, XD)), "legacy")
+        self.assertEqual(selected((None, XD0)), "legacy")
+        self.assertEqual(selected((X8, XD0)), "base")
+        self.assertEqual(origin_rows((X8, XD)), {"b"})
+        self.assertEqual(origin_rows((X8, XD0)), {"a"})
+        res = recover(craft([("w1", (row(1, "c"),))], version(1, 0, 0, origin=(X8, XD))), DESIGN_RULES)
+        self.assertEqual(res["rows"], ("b", "c"))
+        res = recover(craft([("w1", ())], version(1, 0, 0, origin=(X8, XD0))), DESIGN_RULES)
+        self.assertEqual(res["rows"], ("a",))
 
     def test_read_only_open(self):
         disk = craft([("w2", (("row", 1, "r0"),))], version(2, 0, 0))
-        self.assertIsNone(ro_observe(disk, R8_RULES))
+        self.assertIsNone(ro_observe(disk, DESIGN_RULES))
         closed = new_disk()
         d_fsync(closed, d_create(closed, PARENT, "X", ("X", "U", "R0", ("a", "r0"))))
         d_dsync(closed, PARENT)
-        self.assertEqual(ro_observe(closed, R8_RULES), ("a", "r0"))
+        self.assertEqual(ro_observe(closed, DESIGN_RULES), ("a", "r0"))
 
 
 class StepNames(unittest.TestCase):

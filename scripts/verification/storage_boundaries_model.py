@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Small state model of the r8 rules in design/storage-layer-boundaries-design.md.
+"""Small state model of the r9 rules in design/storage-layer-boundaries-design.md.
 
-r8 takes recovery and versioning from the reference implementations
+r9 takes recovery and versioning from the reference implementations
 (fjall / lsm-tree, RocksDB; section 3.6.1 A1-A11) and adds three deviations
 (D1-D3, section 3.6.2) and the root rule (section 3.3). The model checks the
 deviations, the root rule, and the reference steps the deviations lean on:
 the version persist with an atomic CURRENT replace and reused orphan version
-ids (A1), recovery that makes the new WAL segment durable before the recovery
-version (A6), and the ingest commit whose version install happens after the
-WAL record (D3). Inside the work directory the database is a handful of files:
-CURRENT, version files v<id>, WAL segments w<n>, SSTs s<n> / c<n>, the ingest
-file f1, the moved base and legacy originals. Flush, WAL rotation while
-running, deleting old version files while running (Vp5), locks (see
-lock_protocol.py) and the record format inside one segment are not modelled.
+ids (A1), recovery in the RocksDB order (flush, new WAL segment, then the
+recovery version; A6) with the WAL tail rule and gap-free segment numbers
+(section 5.5.1), the legacy selection of v0.8 (D2), and the ingest commit whose
+version install happens after the WAL record (D3). Inside the work directory
+the database is a handful of files: CURRENT, version files v<id>, WAL segments
+w<n>, SSTs s<n> / c<n>, the ingest file f1, the moved base and legacy
+originals. Flush, WAL rotation while running, deleting old version files while
+running (Vp5), locks (see lock_protocol.py) and the record format inside one
+segment are not modelled; crafted tests put a torn record into a segment.
 
 Fault model (section 5.9): every file has the content a process reads
 (volatile) and the content that survives power loss (durable). fsync makes the
@@ -23,9 +25,11 @@ process and keeps everything. P keeps the durable state plus ANY subset of the
 directory operations that are not yet durable (no order between them is
 assumed, also inside one directory), and for each file any state between its
 durable and its volatile content (a WAL keeps a prefix of its records, other
-files may be torn). W makes one fsync fail: a file keeps its pages clean in
-the cache so the content never reaches the disk; a directory keeps its
-operations pending.
+files may be torn). W makes one fsync fail, at every fsync call of a file or
+of a directory (SYNC_IDS): a file keeps its pages clean in the cache so the
+content never reaches a later fsync either; a directory keeps its operations
+pending, and a later successful fsync of that directory makes them durable
+(premise 3 and A9, section 3.6.1).
 
 Run: python3 -B storage_boundaries_model.py [scenario ...]
 """
@@ -44,8 +48,10 @@ RULES = (
     "resume_sync",             # Op4: a found preparing dir is synced before the base moves in
     "atomic_current_replace",  # Vp3: CURRENT is replaced by one rename (A1)
     "reuse_orphan_version",    # Vp1: an orphan v<id> above CURRENT is overwritten (A1)
-    "wal_before_version",      # Rc5: the new WAL segment is durable before the recovery version (A6)
+    "wal_before_version",      # Rc6: the new WAL segment is durable before the recovery version (A6)
+    "reuse_orphan_wal",        # Rc6: the new segment follows the last one with records; an orphan is overwritten
     "installed_skips_file",    # Rc4: an installed ingest does not need its original file (D3)
+    "ingest_record_whole",     # Rc4: replay applies the ordinary updates of an ingest record too (D3)
     "legacy_wal_copied",       # Lg1: legacy WAL records after the checkpoint go into w1 (D2)
     "x_durable_first",         # Cl5: new X durable before Cl6 retires the work dir
     "retire_durable_first",    # Cl7: sync the parent before emptying a found retire dir
@@ -57,9 +63,9 @@ RULES = (
     "export_bounded",          # Ex2: the export holds the records up to the pinned L only
     "dest_roots_checked",      # Ex4: no root of any kind exists at the destination
     "ro_refuses_run",          # read-only open refuses a work dir or a preparing dir
-    "poison",                  # A9: a failed fsync is fatal, nothing is acknowledged
+    "poison",                  # A9: after a failed fsync nothing more is acknowledged
 )
-R8_RULES = frozenset(RULES)
+DESIGN_RULES = frozenset(RULES)
 
 # Labels the model prints. Each is a row id of the section 5.9 tables.
 STEP_IDS = {
@@ -74,9 +80,23 @@ STEP_IDS = {
     "export": ("Ex1", "Ex2", "Ex3", "Ex4", "Ex5", "Ex6"),
 }
 ALL_STEPS = frozenset(s for steps in STEP_IDS.values() for s in steps)
-# Rows that contain an fsync of a file or a directory, so W is injected there too.
-SYNC_STEPS = frozenset({"Op2", "Op3", "Lg1", "Lg2", "Rc5", "Rc6", "Vp1", "Vp2",
-                        "Tx3", "In2", "In4", "Cp2", "Cl3", "Cl6", "Ex3", "Ex5"})
+# Every fsync call of the section 5.9 rows, as (row, fault): "W" fails a file
+# fsync, "W.<dir>" fails the fsync of that directory (run, tmp, parent). The
+# exploration injects W at each one and the tests check that each is reached.
+SYNC_IDS = frozenset({
+    ("Op1", "W.parent"), ("Op2", "W"), ("Op2", "W.tmp"), ("Op3", "W"), ("Op3", "W.tmp"),
+    ("Op4", "W.tmp"), ("Op5", "W.tmp"), ("Op5", "W.parent"), ("Op6", "W.parent"),
+    ("Op7", "W.parent"),
+    ("Lg1", "W"), ("Lg1", "W.tmp"), ("Lg1", "W.parent"), ("Lg2", "W"), ("Lg2", "W.tmp"),
+    ("Lg3", "W.tmp"), ("Lg4", "W.tmp"), ("Lg4", "W.parent"),
+    ("Rc5", "W"), ("Rc5", "W.run"), ("Rc6", "W"), ("Rc6", "W.run"), ("Rc7", "W.run"),
+    ("Vp1", "W"), ("Vp1", "W.run"), ("Vp2", "W"), ("Vp4", "W.run"),
+    ("Tx3", "W"), ("In2", "W"), ("In2", "W.run"), ("In4", "W"),
+    ("Cp2", "W"), ("Cp2", "W.run"), ("Cp5", "W.run"),
+    ("Cl3", "W"), ("Cl5", "W.parent"), ("Cl5", "W.run"), ("Cl6", "W.parent"), ("Cl7", "W.parent"),
+    ("Ex3", "W"), ("Ex5", "W.parent"),
+})
+SYNC_STEPS = frozenset(step for step, _ in SYNC_IDS)
 # Labels that are not rows: the model's own bookkeeping.
 AUTO_LABELS = ("", "open-done", "reopen", "RO")
 
@@ -90,6 +110,9 @@ INVARIANTS = (
     "export_reads_pinned",  # (7) an export finds the version and WAL it pinned
     "dest_single_root",     # (8) the export never adds a second root beside another DB
     "ro_observed_durable",  # (9) what a read-only open returned survives the next open
+    "durable_visible",      # (10) every WAL record whose fsync succeeded is visible after open and close
+    "record_atomic",        # (11) the rows of one WAL record are visible all together or not at all
+    "unselected_absent",    # (12) rows of the legacy original that the old rule did not select never appear
 )
 
 
@@ -121,13 +144,14 @@ def inv_recovery_succeeds(error):
 
 
 def inv_export_complete(expected, dest_content):
-    """expected = (rows acknowledged at the pin, rows visible at the pin, export id)."""
+    """expected = (rows acknowledged at the pin, rows visible at the pin, export id).
+    A reported export holds exactly the logical state at the pin (r9, H10)."""
     if expected is None:
         return None
     acked, visible, eid = expected
     ok = (isinstance(dest_content, tuple) and len(dest_content) == 5 and
           dest_content[:3] == ("X", "E", None) and dest_content[4] == eid and
-          set(acked) <= set(dest_content[3]) <= set(visible))
+          set(acked) <= set(visible) and set(dest_content[3]) == set(visible))
     return None if ok else f"export reported done but the destination is {dest_content!r}"
 
 
@@ -154,6 +178,24 @@ def inv_dest_single_root(names):
     if "dest" in names and "dest.run" in names:
         return "the export put a closed file beside an open work dir"
     return None
+
+
+def inv_durable_visible(durable, rows):
+    missing = sorted(set(durable) - set(rows))
+    return f"durable records {missing} not visible" if missing else None
+
+
+def inv_record_atomic(written, rows):
+    for rec in written:
+        seen = set(rec) & set(rows)
+        if seen and seen != set(rec):
+            return f"only {sorted(seen)} of the record {sorted(rec)} is visible"
+    return None
+
+
+def inv_unselected_absent(forbidden, rows):
+    bad = sorted(set(forbidden) & set(rows))
+    return f"rows {bad} of the unselected legacy original are visible" if bad else None
 
 
 def inv_ro_observed_durable(observed, rows):
@@ -245,14 +287,6 @@ def d_rename(disk, d1, n1, d2, n2, replace=False):
         return False
     disk["pend"].append({"k": "rename", "d1": d1, "n1": n1, "d2": d2, "n2": n2,
                          "o": view[d1][n1], "s": []})
-    return True
-
-
-def d_link(disk, d1, n1, d2, n2):
-    view = vdirs(disk)
-    if n2 in view[d2]:
-        return False
-    disk["pend"].append({"k": "link", "d": d2, "n": n2, "o": view[d1][n1], "s": []})
     return True
 
 
@@ -442,6 +476,23 @@ def rows_of(ident):
     return set(ident[3])
 
 
+def selected(origin):
+    """The v0.8 selection rule (section 5.5.2, Lg1): the sidecar X.d is the
+    database when it exists and either X is missing or X.d has a WAL;
+    otherwise X is. Only the selected original's rows are part of the data;
+    the other one is moved in and kept, never read."""
+    x, xd = origin
+    if xd is not None and (x is None or xd[2]):
+        return "legacy"
+    return "base"
+
+
+def origin_rows(origin):
+    sel = selected(origin)
+    ident = origin[1] if sel == "legacy" else origin[0]
+    return rows_of(ident) if ident is not None else set()
+
+
 def read_version(disk, d):
     """Rc1 (A1): CURRENT names a version file whose content carries the same id."""
     cur = read(disk, d, "CURRENT")
@@ -465,24 +516,40 @@ def _segments(names):
     return sorted(int(n[1:]) for n in names if n[0] == "w" and n[1:].isdigit())
 
 
+TORN_REC = ("torn",)   # a record whose bytes are not all on disk (crafted tests only)
+
+
 def wal_records(disk, d, floor):
-    """Rc2: the records of the segments from floor on. A segment whose header
-    is not complete counts as empty only when no later segment has records."""
+    """Rc2-Rc3 (section 5.5.1). The segment w<floor> must exist and the
+    segment numbers from floor on must have no gap. The tail is the last
+    segment that has records: its last record may be torn and is dropped.
+    Every segment after the tail is empty or has an incomplete header. An
+    incomplete header or a torn record anywhere before that is CorruptWal."""
     live = [n for n in _segments(vdirs(disk)[d]) if n >= floor]
-    if not live:
-        raise RecoveryError("MissingWal", f"no segment from w{floor}")
-    recs, hole = [], None
+    if not live or live[0] != floor:
+        raise RecoveryError("MissingWal", f"no segment w{floor}")
+    if live != list(range(floor, floor + len(live))):
+        raise RecoveryError("CorruptWal", f"segment numbers {live} have a gap")
+    segs = []
     for n in live:
         c = read(disk, d, f"w{n}")
-        if c is None:
-            hole = hole or n
-            continue
-        if not _is_wal(c):
+        if c is not None and not _is_wal(c):
             raise RecoveryError("CorruptWal", f"w{n} is {c!r}")
-        if c and hole is not None:
-            raise RecoveryError("CorruptWal", f"w{hole} has no header but w{n} has records")
-        recs.extend(c)
-    return live, recs
+        segs.append((n, c))
+    tail = max([i for i, (_, c) in enumerate(segs) if c] or [-1])
+    recs = []
+    for i, (n, c) in enumerate(segs):
+        if c is None:
+            if i < tail:
+                raise RecoveryError("CorruptWal", f"w{n} has no header but w{segs[tail][0]} has records")
+            continue
+        for j, r in enumerate(c):
+            if r == TORN_REC:
+                if i == tail and j == len(c) - 1:
+                    continue
+                raise RecoveryError("CorruptWal", f"torn record in w{n} before the end of the log")
+            recs.append(r)
+    return live, recs, (segs[tail][0] if tail >= 0 else None)
 
 
 def recover(disk, rules):
@@ -490,20 +557,19 @@ def recover(disk, rules):
     run = child(disk, "run")
     ver = read_version(disk, run)
     _, vid, run_id, origin, files, floor, flushed, maxing = ver
-    rows = set()
     for name, ident in zip(("base", "legacy"), origin):
         if ident is None:
             continue
         got = read(disk, run, name)
         if got != ident:
             raise RecoveryError("MissingFile", f"{name} is {got!r}")
-        rows |= rows_of(ident)
+    rows = origin_rows(origin)
     for name, content in files:
         got = read(disk, run, name)
         if got != content:
             raise RecoveryError("MissingFile", f"{name} is {got!r}")
         rows |= set(content[1])
-    _, recs = wal_records(disk, run, floor)
+    _, recs, tail = wal_records(disk, run, floor)
     replay, expect = [], flushed + 1
     for r in recs:
         if r[1] <= flushed:
@@ -522,7 +588,8 @@ def recover(disk, rules):
             new_rows.add(r[2])
             continue
         _, lsn, fname, frows, urows = r
-        new_rows |= set(urows)
+        if "ingest_record_whole" in rules:
+            new_rows |= set(urows)
         if lsn > maxing:
             if read(disk, run, fname) != ("F", frows):
                 raise RecoveryError("IngestMissing", fname)
@@ -535,8 +602,13 @@ def recover(disk, rules):
     x = read(disk, PARENT, "X")
     if x is not None and not (isinstance(x, tuple) and x[0] == "X" and x[1] == "U" and x[2] == run_id):
         raise RecoveryError("AmbiguousRun", f"X beside the work dir is {x!r}")
-    segs = _segments(vdirs(disk)[run])
-    m = segs[-1] + 1
+    # Rc6 (section 5.5.1): the new segment follows the last one with records.
+    # A later segment can only be an orphan of an earlier recovery that
+    # stopped before its version; like an orphan version file (A1) it is
+    # overwritten, so the numbers from floor on stay without a gap.
+    m = (tail if tail is not None else floor) + 1
+    if "reuse_orphan_wal" not in rules:
+        m = _segments(vdirs(disk)[run])[-1] + 1
     sst = None
     if new_rows:
         sst = (f"s{m}", ("S", tuple(sorted(new_rows))))
@@ -552,18 +624,17 @@ def build_rows(disk, d, ver, upto):
     if d is None:
         return None, "the work dir"
     _, vid, _, origin, files, floor, flushed, maxing = ver
-    rows = set()
     for name, ident in zip(("base", "legacy"), origin):
         if ident is not None:
             if read(disk, d, name) != ident:
                 return None, name
-            rows |= rows_of(ident)
+    rows = origin_rows(origin)
     for name, content in files:
         if read(disk, d, name) != content:
             return None, name
         rows |= set(content[1])
     try:
-        _, recs = wal_records(disk, d, floor)
+        _, recs, _ = wal_records(disk, d, floor)
     except RecoveryError as err:
         return None, str(err)
     for r in recs:
@@ -593,6 +664,7 @@ def _init(files, dirs=()):
 X0 = ("X", "U", "Rold", ("a",))
 X8 = ("X8", "U", None, ("a",))
 XD = ("L", ("b",), (("row", "c"),))   # v0.8 sidecar: one SST row and one WAL record after the checkpoint
+XD0 = ("L", ("b",), None)              # v0.8 sidecar without a WAL: the old rule selects X
 
 
 def init_single():
@@ -601,6 +673,10 @@ def init_single():
 
 def init_legacy():
     return _init([("X", X8), ("Xd", XD)])
+
+
+def init_legacy_x():
+    return _init([("X", X8), ("Xd", XD0)])
 
 
 def init_legacy_d_only():
@@ -619,8 +695,10 @@ SCENARIOS = {
                    "D1: Op1-Op7, recovery Rc5-Rc7 and Vp1-Vp4, Cl1-Cl8 and the root rule"),
     "close-reopen": (init_single, ("a",), [("writer", "closer"), ("closer",)], True, 1, 0, (),
                      "D1: open and close again the file the first close wrote"),
-    "legacy": (init_legacy, ("a", "b", "c"), [("closer",)], False, 2, 1, (),
-               "D2: the v0.8 X and X.d with a WAL-only row (Lg1-Lg4), then close"),
+    "legacy": (init_legacy, ("b", "c"), [("closer",)], False, 2, 1, (),
+               "D2: the v0.8 X and X.d with a WAL: X.d is selected (Lg1-Lg4), then close"),
+    "legacy-x": (init_legacy_x, ("a",), [("closer",)], False, 2, 0, (),
+                 "D2: the v0.8 X and X.d without a WAL: X is selected"),
     "legacy-d-only": (init_legacy_d_only, ("b", "c"), [("closer",)], False, 2, 0, (),
                       "D2: a v0.8 sidecar without a single file"),
     "ingest": (init_single, ("a",), [("ingester",), ("closer",)], False, 2, 1, (),
@@ -631,11 +709,12 @@ SCENARIOS = {
                "A11 with the D1 file: Ex1-Ex6 beside a commit and close"),
     "export-busy": (init_dest_busy, ("a",), [("exporter",)], False, 1, 0, (),
                     "D1: the export destination already has an open work dir"),
-    "export-link": (init_single, ("a",), [("writer", "exporter")], False, 1, 1, ("link",),
-                    "D1: Ex4 by link and unlink where no-replace rename is missing"),
-    "wbfail": (init_single, ("a",), [("writer",), ("writer", "closer")], False, 2, 1, ("ro",),
+    "wbfail": (init_single, ("a",), [("writer",), ("writer", "closer")], False, 2, 1, ("ro", "two"),
                "A9: a failed fsync, a read-only open, a restart, commits and close"),
 }
+
+# Rows that must never be visible (written by hand, like the expected rows).
+FORBIDDEN = {"legacy": ("a",), "legacy-x": ("b",)}
 
 # Rule switched off -> (scenario, invariant its counterexample breaks)
 RULE_CHECKS = {
@@ -644,12 +723,14 @@ RULE_CHECKS = {
     "atomic_current_replace": ("open-close", "recovery_succeeds"),
     "reuse_orphan_version": ("open-close", "recovery_succeeds"),
     "wal_before_version": ("open-close", "recovery_succeeds"),
+    "reuse_orphan_wal": ("open-close", "recovery_succeeds"),
     "x_durable_first": ("open-close", "recovery_succeeds"),
     "retire_durable_first": ("open-close", "recovery_succeeds"),
     "sync_before_publish": ("open-close", "recovery_succeeds"),
     "legacy_wal_copied": ("legacy", "acked_visible"),
     "ingest_durable_first": ("ingest", "ingest_complete"),
     "installed_skips_file": ("ingest-compact", "recovery_succeeds"),
+    "ingest_record_whole": ("ingest", "record_atomic"),
     "export_sync": ("export", "export_complete"),
     "export_bounded": ("export", "export_complete"),
     "close_waits_pins": ("export", "export_reads_pinned"),
@@ -671,7 +752,8 @@ def initial_state(name):
     return {"disk": normalize(sc[0]()),
             "proc": new_proc(0),
             "ghost": {"acked": tuple(sorted(sc[1])), "observed": (), "export": None,
-                      "outcome": None, "close_ok": False, "bad": None, "crash": 0, "w": 0}}
+                      "outcome": None, "close_ok": False, "bad": None, "crash": 0, "w": 0,
+                      "written": (), "durable": (), "forbid": FORBIDDEN.get(name, ())}}
 
 
 def stop(s):
@@ -685,10 +767,28 @@ def create_synced(s, d, name, content, fail, sync=True):
     return d_fsync(s["disk"], oid, fail)
 
 
+def w_suffix(kind):
+    """Label suffix of an injected W: a file fsync is "!W", a directory
+    fsync names its directory, e.g. "Vp1!W.run"."""
+    return "!W" if kind == "file" else "!W." + kind
+
+
+def ds(label, kind, dir_of, then):
+    """One directory fsync as a step. kind names the directory (run, tmp,
+    parent, retire), so W is injected and counted at each sync call (section
+    13.7). A failed directory sync stops the process (A9)."""
+    def fn(s, fail):
+        if d_dsync(s["disk"], dir_of(s), fail):
+            then(s)
+        else:
+            stop(s)
+    return label, kind, fn
+
+
 # ---------------------------------------------------------------- version persist (A1)
 
 def vp_step(st, rules, job, on_done):
-    """Vp1-Vp4 for the version in proc.jobs[job]. Returns (label, has_fsync, fn)."""
+    """Vp1-Vp4 for the version in proc.jobs[job]. Returns (label, sync kind or False, fn)."""
     j = st["proc"]["jobs"][job]
     pc, ver = j["pc"], j["ver"]
     vname = f"v{ver[1]}"
@@ -708,16 +808,16 @@ def vp_step(st, rules, job, on_done):
                 to(s, 1)
             else:
                 stop(s)
-        return "Vp1", True, fn
+        return "Vp1", "file", fn
     if pc == 1:
-        return "Vp1", False, lambda s, f: (d_dsync(s["disk"], run(s)), to(s, 2))
+        return ds("Vp1", "run", run, lambda s: to(s, 2))
     if pc == 2:
         def fn(s, fail):
             if create_synced(s, run(s), "cur.tmp", ("CUR", ver[1]), fail):
                 to(s, 3)
             else:
                 stop(s)
-        return "Vp2", True, fn
+        return "Vp2", "file", fn
     if pc == 3:
         if "atomic_current_replace" in rules:
             return "Vp3", False, lambda s, f: (d_rename(s["disk"], run(s), "cur.tmp", run(s), "CURRENT",
@@ -727,27 +827,24 @@ def vp_step(st, rules, job, on_done):
         return "Vp3", False, lambda s, f: (d_rename(s["disk"], run(s), "cur.tmp", run(s), "CURRENT"),
                                            to(s, 5))
 
-    def fn(s, fail):
-        d_dsync(s["disk"], run(s))
+    def done(s):
         del s["proc"]["jobs"][job]
         s["proc"]["ver"] = ver
         on_done(s)
-    return "Vp4", False, fn
+    return ds("Vp4", "run", run, done)
 
 
 # ---------------------------------------------------------------- open (root rule)
 
 def opener_step(st, rules):
-    """Next step of the open. Returns (label, has_fsync, fn(state, fail)),
+    """Next step of the open. Returns (label, sync kind or False, fn(state, fail)),
     None when open is done, or raises RecoveryError."""
     disk, o = st["disk"], st["proc"]["o"]
     P = PARENT
 
     if o.get("need_psync"):
-        def fn(s, fail):
-            d_dsync(s["disk"], P)
-            s["proc"]["o"]["need_psync"] = None
-        return o["need_psync"], False, fn
+        return ds(o["need_psync"], "parent", lambda s: P,
+                  lambda s: s["proc"]["o"].__setitem__("need_psync", None))
 
     if o.get("creating"):
         return create_step(st, rules)
@@ -760,10 +857,7 @@ def opener_step(st, rules):
     # The retire name is always garbage (section 3.3, Cl7).
     if "retire" in names:
         if "retire_durable_first" in rules and not o.get("rs"):
-            def fn(s, fail):
-                d_dsync(s["disk"], P)
-                s["proc"]["o"]["rs"] = True
-            return "Cl7", False, fn
+            return ds("Cl7", "parent", lambda s: P, lambda s: s["proc"]["o"].__setitem__("rs", True))
         inner = sorted(vdirs(disk)[names["retire"]])
         if inner:
             def fn(s, fail, inner=inner):
@@ -786,9 +880,10 @@ def opener_step(st, rules):
             raise RecoveryError("AmbiguousRun", "work dir and preparing dir")
         if not o.get("rec"):
             res = recover(disk, rules)
-            order = (["rc5a", "rc5b"] if "wal_before_version" in rules else []) + \
-                (["rc6a", "rc6b"] if res["sst"] else []) + ["vp"] + \
-                ([] if "wal_before_version" in rules else ["rc5a", "rc5b"]) + ["rc7a", "rc7b"]
+            # Section 5.5.1 (RocksDB order, A6): Rc5 flush, Rc6 new WAL, then the version.
+            order = (["fl_a", "fl_b"] if res["sst"] else []) + \
+                (["nw_a", "nw_b"] if "wal_before_version" in rules else []) + ["vp"] + \
+                ([] if "wal_before_version" in rules else ["nw_a", "nw_b"]) + ["rc7a", "rc7b"]
 
             def fn(s, fail, res=res, order=order):
                 s["proc"]["o"].update(rq=order, res=res)
@@ -806,10 +901,8 @@ def opener_step(st, rules):
             v1 = read_version(disk, tmp)
             legacy = v1[3][1] is not None
             if "resume_sync" in rules and not o.get("tsync"):
-                def fn(s, fail):
-                    d_dsync(s["disk"], child(s["disk"], "tmp"))
-                    s["proc"]["o"]["tsync"] = True
-                return ("Lg3" if legacy else "Op4"), False, fn
+                return ds("Lg3" if legacy else "Op4", "tmp", lambda s: child(s["disk"], "tmp"),
+                          lambda s: s["proc"]["o"].__setitem__("tsync", True))
             inner = vdirs(disk)[tmp]
             for outer, inside, ident in (("X", "base", v1[3][0]), ("Xd", "legacy", v1[3][1])):
                 if ident is None or inside in inner:
@@ -824,15 +917,11 @@ def opener_step(st, rules):
                 return ("Lg3" if legacy else "Op4"), False, fn
             lab5, lab6 = ("Lg4", "Lg4") if legacy else ("Op5", "Op6")
             if not o.get("s5a"):
-                def fn(s, fail):
-                    d_dsync(s["disk"], child(s["disk"], "tmp"))
-                    s["proc"]["o"]["s5a"] = True
-                return lab5, False, fn
+                return ds(lab5, "tmp", lambda s: child(s["disk"], "tmp"),
+                          lambda s: s["proc"]["o"].__setitem__("s5a", True))
             if not o.get("s5b"):
-                def fn(s, fail):
-                    d_dsync(s["disk"], P)
-                    s["proc"]["o"]["s5b"] = True
-                return lab5, False, fn
+                return ds(lab5, "parent", lambda s: P,
+                          lambda s: s["proc"]["o"].__setitem__("s5b", True))
 
             def fn(s, fail):
                 d_rename(s["disk"], P, "tmp", P, "run")
@@ -864,8 +953,8 @@ def opener_step(st, rules):
         def fn(s, fail, x=x, xd=xd, life=life):
             run_id = f"R{life}"
             recs = ()
-            if xd is not None and "legacy_wal_copied" in rules:
-                recs = tuple(("row", i + 1, r[1]) for i, r in enumerate(xd[2]))
+            if selected((x, xd)) == "legacy" and "legacy_wal_copied" in rules:
+                recs = tuple(("row", i + 1, r[1]) for i, r in enumerate(xd[2] or ()))
             v1 = ("V", 1, run_id, (x, xd), (), 1, 0, 0)
             s["proc"]["o"].update(creating=True, cs=0, legacy=xd is not None, v1=v1, w1=recs)
             s["ghost"]["close_ok"] = False
@@ -900,20 +989,20 @@ def create_step(st, rules):
     if cs == 0:
         return l1, False, lambda s, f: (d_mkdir(s["disk"], P, "tmp"), nxt(s))
     if cs == 1:
-        return l1, False, lambda s, f: (d_dsync(s["disk"], P), nxt(s))
+        return ds(l1, "parent", lambda s: P, nxt)
     if cs == 2:
-        return l2, True, make("w1", o["w1"])
+        return l2, "file", make("w1", o["w1"])
     if cs == 3:
-        return l2, True, make("v1", o["v1"])
+        return l2, "file", make("v1", o["v1"])
     if cs == 4:
-        return l2, False, lambda s, f: (d_dsync(s["disk"], tmp(s)), nxt(s))
+        return ds(l2, "tmp", tmp, nxt)
     if cs == 5:
-        return l3, strict, make("cur.tmp", ("CUR", 1), strict)
+        return l3, ("file" if strict else False), make("cur.tmp", ("CUR", 1), strict)
     if cs == 6:
         return l3, False, lambda s, f: (d_rename(s["disk"], tmp(s), "cur.tmp", tmp(s), "CURRENT"),
                                         nxt(s, 1 if strict else 2))
     if cs == 7:
-        return l3, False, lambda s, f: (d_dsync(s["disk"], tmp(s)), nxt(s))
+        return ds(l3, "tmp", tmp, nxt)
 
     def done(s, fail):
         s["proc"]["o"].update(creating=False, tsync=True)
@@ -921,7 +1010,7 @@ def create_step(st, rules):
 
 
 def recovery_step(st, rules):
-    """Rc5-Rc7 and the recovery version Vp1-Vp4 (A6: new WAL segment before the version)."""
+    """Rc5 flush, Rc6 new WAL segment, the recovery version Vp1-Vp4, Rc7 (A6)."""
     o = st["proc"]["o"]
     res = o["res"]
     stage = o["rq"][0]
@@ -932,24 +1021,24 @@ def recovery_step(st, rules):
     def pop(s):
         s["proc"]["o"]["rq"] = s["proc"]["o"]["rq"][1:]
 
-    if stage == "rc5a":
-        def fn(s, fail):
-            if create_synced(s, run(s), f"w{res['m']}", (), fail):
-                pop(s)
-            else:
-                stop(s)
-        return "Rc5", True, fn
-    if stage == "rc5b":
-        return "Rc5", False, lambda s, f: (d_dsync(s["disk"], run(s)), pop(s))
-    if stage == "rc6a":
+    if stage == "fl_a":
         def fn(s, fail):
             if create_synced(s, run(s), res["sst"][0], res["sst"][1], fail):
                 pop(s)
             else:
                 stop(s)
-        return "Rc6", True, fn
-    if stage == "rc6b":
-        return "Rc6", False, lambda s, f: (d_dsync(s["disk"], run(s)), pop(s))
+        return "Rc5", "file", fn
+    if stage == "fl_b":
+        return ds("Rc5", "run", run, pop)
+    if stage == "nw_a":
+        def fn(s, fail):
+            if create_synced(s, run(s), f"w{res['m']}", (), fail):
+                pop(s)
+            else:
+                stop(s)
+        return "Rc6", "file", fn
+    if stage == "nw_b":
+        return ds("Rc6", "run", run, pop)
     if stage == "vp":
         if "rec" not in st["proc"]["jobs"]:
             def fn(s, fail):
@@ -958,7 +1047,7 @@ def recovery_step(st, rules):
         return vp_step(st, rules, "rec", pop)
     if stage == "rc7a":
         ver = res["ver"]
-        keep = {"CURRENT", f"v{ver[1]}", "base", "legacy", f"w{ver[5]}"} | {n for n, _ in ver[4]}
+        keep = {"CURRENT", "LOCK", f"v{ver[1]}", "base", "legacy", f"w{ver[5]}"} | {n for n, _ in ver[4]}
         garbage = sorted(set(vdirs(st["disk"])[run(st)]) - keep)
         if not garbage:
             return "", False, lambda s, f: pop(s)
@@ -969,15 +1058,14 @@ def recovery_step(st, rules):
             pop(s)
         return "Rc7", False, fn
 
-    def fn(s, fail):
-        d_dsync(s["disk"], run(s))
+    def done(s):
         p = s["proc"]
         p["o"].update(rq=None, rec=True)
         p["vis"] = res["rows"]
         p["run_id"] = res["run_id"]
         p["seg"] = f"w{res['m']}"
         p["lsn"] = p["applied"] = res["last"]
-    return "Rc7", False, fn
+    return ds("Rc7", "run", run, done)
 
 
 # ---------------------------------------------------------------- read-only open
@@ -1013,7 +1101,7 @@ def in_commit_section(proc):
 
 
 def actor_step(st, name, rules, opts):
-    """Next step of one actor: (label, has_fsync, fn), or None when blocked or done."""
+    """Next step of one actor: (label, sync kind or False, fn), or None when blocked or done."""
     proc = st["proc"]
     pc = proc["acts"][name]
     if pc is None:
@@ -1027,15 +1115,29 @@ def actor_step(st, name, rules, opts):
     def seg(s):
         return lookup(s["disk"], run, s["proc"]["seg"])
 
-    def synced_or_poison(s, fail, oid):
+    def written(s, rows):
+        s["ghost"]["written"] = s["ghost"]["written"] + (tuple(sorted(rows)),)
+
+    def synced(s, fail, oid, rows):
+        """A WAL fsync. On success the record is durable unless an earlier
+        failure already lost the file's pages. On failure the request is not
+        acknowledged; with the poison rule nothing later is acknowledged
+        either (A9)."""
         ok = d_fsync(s["disk"], oid, fail)
+        if ok and not s["disk"]["files"][oid]["lost"]:
+            s["ghost"]["durable"] = tuple(sorted(set(s["ghost"]["durable"]) | set(rows)))
         if not ok and "poison" in rules:
             s["proc"]["poison"] = True
-            go(s, None)
-        return ok or "poison" not in rules
+        return ok
 
     if name == "writer":
-        row = f"r{proc['life']}"
+        n = proc["o"].get("wn", 0)
+        row = f"r{proc['life']}" + ("b" if n else "")
+
+        def next_commit(s):
+            more = "two" in opts and s["proc"]["o"].get("wn", 0) == 0
+            s["proc"]["o"]["wn"] = s["proc"]["o"].get("wn", 0) + 1
+            go(s, 0 if more else None)
         if proc["poison"]:
             return None
         if pc == 0:
@@ -1045,15 +1147,16 @@ def actor_step(st, name, rules, opts):
             def fn(s, fail):
                 s["proc"]["lsn"] += 1
                 d_append(s["disk"], seg(s), ("row", s["proc"]["lsn"], row))
+                written(s, (row,))
                 s["proc"]["o"]["wlsn"] = s["proc"]["lsn"]
                 go(s, 1)
             return "Tx2", False, fn
         if pc == 1:
             def fn(s, fail):
-                if synced_or_poison(s, fail, seg(s)):
+                if synced(s, fail, seg(s), (row,)):
                     ack(s, (row,), s["proc"]["o"]["wlsn"])
-                    go(s, None)
-            return "Tx3", True, fn
+                next_commit(s)
+            return "Tx3", "file", fn
 
     if name == "ingester":
         if proc["poison"]:
@@ -1062,25 +1165,26 @@ def actor_step(st, name, rules, opts):
             def fn(s, fail):
                 if create_synced(s, run, "f1", ("F", ("i1",)), fail):
                     go(s, 1 if "ingest_durable_first" in rules else 2)
-                elif "poison" in rules:
-                    s["proc"]["poison"] = True
+                else:
+                    if "poison" in rules:
+                        s["proc"]["poison"] = True
                     go(s, None)
-            return "In2", True, fn
+            return "In2", "file", fn
         if pc == 1:
-            return "In2", False, lambda s, f: (d_dsync(s["disk"], run), go(s, 2))
+            return ds("In2", "run", lambda s: child(s["disk"], "run"), lambda s: go(s, 2))
         if pc == 2:
             def fn(s, fail):
                 s["proc"]["lsn"] += 1
                 lsn = s["proc"]["lsn"]
                 d_append(s["disk"], seg(s), ("ing", lsn, "f1", ("i1",), ("u1",)))
+                written(s, ("i1", "u1"))
                 s["proc"]["o"]["ilsn"] = lsn
                 go(s, 3)
             return "In4", False, fn
         if pc == 3:
             def fn(s, fail):
-                if synced_or_poison(s, fail, seg(s)):
-                    go(s, 4)
-            return "In4", True, fn
+                go(s, 4 if synced(s, fail, seg(s), ("i1", "u1")) else None)
+            return "In4", "file", fn
         if pc == 4:
             if "ing" not in proc["jobs"]:
                 def fn(s, fail):
@@ -1106,9 +1210,9 @@ def actor_step(st, name, rules, opts):
                     go(s, 1)
                 else:
                     stop(s)
-            return "Cp2", True, fn
+            return "Cp2", "file", fn
         if pc == 1:
-            return "Cp2", False, lambda s, f: (d_dsync(s["disk"], run), go(s, 2))
+            return ds("Cp2", "run", lambda s: child(s["disk"], "run"), lambda s: go(s, 2))
         if pc == 2:
             if "cp" not in proc["jobs"]:
                 def fn(s, fail):
@@ -1120,7 +1224,7 @@ def actor_step(st, name, rules, opts):
         if pc == 3:
             return "Cp5", False, lambda s, f: (d_unlink(s["disk"], run, "f1"), go(s, 4))
         if pc == 4:
-            return "Cp5", False, lambda s, f: (d_dsync(s["disk"], run), go(s, None))
+            return ds("Cp5", "run", lambda s: child(s["disk"], "run"), lambda s: go(s, None))
 
     if name == "exporter":
         if pc == 0:
@@ -1154,7 +1258,7 @@ def actor_step(st, name, rules, opts):
                 else:
                     s["ghost"]["outcome"] = "NotPublished"
                     go(s, 7)
-            return "Ex3", True, fn
+            return "Ex3", "file", fn
         if pc == 3:
             names = vdirs(st["disk"])[P]
             busy = [n for n in ("dest", "dest.run", "dest.tmp", "dest.retire", "dest.d") if n in names]
@@ -1165,15 +1269,10 @@ def actor_step(st, name, rules, opts):
                 if busy:
                     s["ghost"]["outcome"] = "NotPublished"
                     go(s, 7)
-                elif "link" in opts:
-                    d_link(s["disk"], P, "dtmp", P, "dest")
-                    go(s, 4)
                 else:
                     d_rename(s["disk"], P, "dtmp", P, "dest")
                     go(s, 5)
             return "Ex4", False, fn
-        if pc == 4:
-            return "Ex4", False, lambda s, f: (d_unlink(s["disk"], P, "dtmp"), go(s, 5))
         if pc == 5:
             def fn(s, fail):
                 if d_dsync(s["disk"], P, fail):
@@ -1183,7 +1282,7 @@ def actor_step(st, name, rules, opts):
                 else:
                     s["ghost"]["outcome"] = "Unknown"
                 go(s, 7)
-            return "Ex5", True, fn
+            return "Ex5", "parent", fn
         if pc == 7:
             def fn(s, fail):
                 s["proc"]["pin"] = None
@@ -1224,14 +1323,14 @@ def actor_step(st, name, rules, opts):
                 else:
                     stop(s)
                     go(s, None)
-            return "Cl3", True, fn
+            return "Cl3", "file", fn
         if pc == 3:
             return "Cl4", False, lambda s, f: (d_rename(s["disk"], run, "close.tmp", P, "X"),
                                                go(s, 4 if "x_durable_first" in rules else 6))
         if pc == 4:
-            return "Cl5", False, lambda s, f: (d_dsync(s["disk"], P), go(s, 5))
+            return ds("Cl5", "parent", lambda s: P, lambda s: go(s, 5))
         if pc == 5:
-            return "Cl5", False, lambda s, f: (d_dsync(s["disk"], run), go(s, 6))
+            return ds("Cl5", "run", lambda s: child(s["disk"], "run"), lambda s: go(s, 6))
         if pc == 6:
             return "Cl6", False, lambda s, f: (d_rename(s["disk"], P, "run", P, "retire"), go(s, 7))
         if pc == 7:
@@ -1242,7 +1341,7 @@ def actor_step(st, name, rules, opts):
                 else:
                     stop(s)
                     go(s, None)
-            return "Cl6", True, fn
+            return "Cl6", "parent", fn
         if pc == 8:
             retire = child(st["disk"], "retire")
             inner = sorted(vdirs(st["disk"])[retire]) if retire else []
@@ -1253,7 +1352,7 @@ def actor_step(st, name, rules, opts):
                 return "Cl7", False, fn
             return "Cl7", False, lambda s, f: (d_unlink(s["disk"], P, "retire"), go(s, 9))
         if pc == 9:
-            return "Cl7", False, lambda s, f: (d_dsync(s["disk"], P), go(s, 10))
+            return ds("Cl7", "parent", lambda s: P, lambda s: go(s, 10))
         if pc == 10:
             def fn(s, fail):
                 go(s, None)
@@ -1279,9 +1378,21 @@ def check_state(st):
     if e:
         return ("close_final", e)
     if st["proc"]["phase"] == "closed":
-        e = inv_close_leaves_x(names, read(st["disk"], PARENT, "X"), g["acked"])
+        x = read(st["disk"], PARENT, "X")
+        e = inv_close_leaves_x(names, x, g["acked"])
         if e:
             return ("close_leaves_x", e)
+        return rows_check(g, x[3])
+    return None
+
+
+def rows_check(g, rows):
+    """Invariants (10)-(12) on the rows after an open or in the closed X."""
+    for inv, e in (("durable_visible", inv_durable_visible(g["durable"], rows)),
+                   ("record_atomic", inv_record_atomic(g["written"], rows)),
+                   ("unselected_absent", inv_unselected_absent(g["forbid"], rows))):
+        if e:
+            return inv, e
     return None
 
 
@@ -1308,6 +1419,10 @@ def successors(st, scenario, rules):
                 v = inv_ro_observed_durable(g["observed"], proc["vis"])
                 if v:
                     yield "open-done", None, ("ro_observed_durable", v)
+                    return
+                v = rows_check(g, proc["vis"])
+                if v:
+                    yield "open-done", None, v
                     return
 
                 def fn(s, fail):
@@ -1336,14 +1451,14 @@ def successors(st, scenario, rules):
                              ("recovery_succeeds", inv_recovery_succeeds(err)))
         return
 
-    for label, has_fsync, fn in moves:
-        for fail in ([False, True] if has_fsync and g["w"] < wmax else [False]):
+    for label, kind, fn in moves:
+        for fail in ([False, True] if kind and g["w"] < wmax else [False]):
             ns = clone(st)
             fn(ns, fail)
             if fail:
                 ns["ghost"]["w"] += 1
             ns["disk"] = normalize(ns["disk"])
-            yield label + ("!W" if fail else ""), ns, check_state(ns)
+            yield label + (w_suffix(kind) if fail else ""), ns, check_state(ns)
 
     if g["crash"] < kp:
         crashes = [("K", st["disk"])] + power_loss(st["disk"])
@@ -1357,7 +1472,7 @@ def successors(st, scenario, rules):
             yield label, ns, check_state(ns)
 
 
-def explore(scenario, rules=R8_RULES, reach=None, limit=3_000_000):
+def explore(scenario, rules=DESIGN_RULES, reach=None, limit=3_000_000):
     """Breadth-first search over every interleaving and fault.
 
     Returns (number of states, counterexample or None); a counterexample is
@@ -1374,8 +1489,9 @@ def explore(scenario, rules=R8_RULES, reach=None, limit=3_000_000):
                 if label == "K" or label.startswith("P"):
                     if came in ALL_STEPS:
                         reach.add((came, label[0]))
-                elif label.endswith("!W"):
-                    reach.add((label[:-2], "W"))
+                elif "!W" in label:
+                    step, w = label.split("!")
+                    reach.add((step, w))
             if bad is not None:
                 return len(parent), (bad[0], bad[1], _trace(parent, key) + [label])
             k = freeze(ns)
@@ -1400,10 +1516,10 @@ def shown(trace):
 
 
 def _is_fault(label):
-    return label == "K" or label.startswith("P") or label.endswith("!W")
+    return label == "K" or label.startswith("P") or "!W" in label
 
 
-def replay(scenario, trace, rules=R8_RULES, finish=False):
+def replay(scenario, trace, rules=DESIGN_RULES, finish=False):
     """Follows a fixed trace. Each entry is a label, or a function that picks a
     label (for the long P labels). When the next entry is not a possible step
     and exactly one step that is not a fault is possible, that step is taken.
@@ -1439,16 +1555,16 @@ def replay(scenario, trace, rules=R8_RULES, finish=False):
 def main(argv):
     names = argv or list(SCENARIOS)
     reach = set()
-    print("scenario | states under the r8 rules | result")
+    print("scenario | states under the design rules | result")
     for name in names:
-        n, cex = explore(name, R8_RULES, reach)
+        n, cex = explore(name, DESIGN_RULES, reach)
         print(f"{name} | {n} | {'no counterexample' if cex is None else cex}", flush=True)
     print()
     print("rule switched off | scenario | states | invariant broken | shortest trace")
     for rule, (scen, inv) in RULE_CHECKS.items():
         if scen not in names:
             continue
-        n, cex = explore(scen, R8_RULES - {rule})
+        n, cex = explore(scen, DESIGN_RULES - {rule})
         if cex is None:
             print(f"{rule} | {scen} | {n} | NONE (expected {inv}) |", flush=True)
         else:
