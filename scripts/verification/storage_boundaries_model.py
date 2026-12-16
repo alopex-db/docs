@@ -1,1279 +1,947 @@
-"""Small state model for design/storage-layer-boundaries-design.md (r6).
+#!/usr/bin/env python3
+"""Small state model of the r7 rules in design/storage-layer-boundaries-design.md.
 
-This is a verification appendix for the design document, not an implementation.
-It explores every interleaving of a few concurrent procedures (commit, ingest,
-flush, compaction, manifest switch, close), every crash point and two I/O
-faults, and checks that acknowledged commits survive and are visible when they
-are acknowledged, that an ingest is never partly visible, and that recovery
-never depends on a state that a later power loss can take back.
+r7 takes recovery and versioning as-is from the reference implementations
+(fjall / lsm-tree, RocksDB; section 3.6.1 A1-A11). This model checks only what
+the design adds itself: the three deviations D1-D3 (section 3.6.2) and the root
+rule (section 3.3). Inside the work directory the database is abstracted to the
+files the deviations touch: CURRENT (standing for v1 and its pointer), the
+moved base files, one WAL file and one ingest file. Flush, Compaction, later
+version files and WAL rotation follow A1-A11 and are not modelled. Recovery
+Rc5-Rc6 (A6) is one step whose result is durable: the records recovery read
+become a new durable WAL (standing for the recovery flush, the recovery version
+and the new segment).
 
-Each step of each procedure carries the step ID of the design's stop-point
-table (section 5.9); ``STEP_IDS`` lists them and the design's table says which
-rows are executed here.
+Fault model (section 5.9): every file has the content a process reads
+(volatile) and the content that survives power loss (durable). fsync makes the
+content durable. Directory operations are visible at once and become durable
+when every directory they touch has been synced; a rename across two
+directories survives power loss whole or not at all (premise 2). K kills the
+process and keeps everything. P keeps the durable state plus, independently per
+directory, any prefix of the directory operations that are not yet durable, and
+for each file any state between its durable and its volatile content (a torn
+state for files other than the WAL). W makes one fsync fail and leaves its
+pages clean in the cache, so the content never reaches the disk.
 
-Fault model
------------
-* There are three directories: ``meta`` (SLOT, CURRENT, manifests), ``wal``
-  (WAL segments) and ``data`` (SST files and temporary files). Each file has a
-  current content (what the process reads; the page cache) and a durable
-  content (what survives power loss).
-* ``fsync(file)`` makes the current content of that file durable. It does not
-  make the file's *name* durable. ``dirsync(dir)`` makes the pending name
-  changes of that one directory durable and nothing else.
-* ``K`` (process kill) loses memory only. The disk keeps the current content,
-  the visible names and the page-cache state, including pages left clean by a
-  failed writeback (below).
-* ``P`` (power loss) keeps the durable names plus any subset of the pending
-  name changes, applied in their original order (so each directory loses an
-  arbitrary subset of its unsynced changes, independently of the others); and
-  for each file any content between its durable content and its current
-  content (any prefix of the appended records, or either version after a
-  truncation). Names and contents are chosen independently.
-* A WAL write may be torn: a partial record (``T``) is written and the call
-  fails. Records are otherwise atomic, as with length and CRC framing; this is
-  a framing assumption that the implementation checks with corruption and
-  short-write tests (design 13.1 and 13.3), not something this model proves.
-* A sync may fail with a writeback error (``W``): the data does not reach the
-  disk, but the pages stay readable in the cache and are no longer dirty, so a
-  later sync of the same file does not write them again (Linux reports a
-  writeback error once per open file description and later syncs return 0;
-  Documentation/filesystems/vfs.rst, v6.12, lines 760-784). If the file is
-  extended and synced later, the lost range becomes a hole (``X``) on the disk.
-  After ``W`` the process halts (design 3.6, rule R2) and only a crash
-  follows. A power loss clears the cache.
-
-Rules (design section 3.6)
---------------------------
-* ``serial_queue`` (R1): every change to the version record, including the
-  manifest switch, goes through one serialized queue.
-* ``fifo_install`` (R1): Flush edits are installed in the order in which their
-  memtables were switched.
-* ``ack_after_install`` (R1): an ingest commit is installed into the version
-  before it is acknowledged and before the commit section is released.
-* ``rewrite`` (R2, r6): recovery never depends on pages it only read. It writes
-  the WAL records it adopts into a new sealed copy segment, the version into a
-  new manifest and CURRENT, and the usage slot again, syncs them, and only then
-  installs, deletes or retires anything. Without it (and without the r5 rule
-  ``adopt_sync``) recovery depends on cached pages directly.
-* ``adopt_sync`` (r5 rule, kept to show why it is not enough): recovery syncs
-  the records it read before depending on them. A sync cannot rewrite pages
-  whose writeback already failed.
-* ``wal_owner`` (R2): the new WAL segment's name and header are durable
-  before an older segment can be retired, and the active segment is never
-  retired.
-* ``wal_poison`` (R2): after a torn or failed WAL write, no record is appended
-  until recovery has re-established the tail.
-
-Run ``python3 -B scripts/verification/storage_boundaries_model.py`` to
-explore every scenario under the r6 rules and, for each rule, show the
-counterexample found when that rule is switched off.
+Run: python3 -B storage_boundaries_model.py [scenario ...]
 """
 
-from __future__ import annotations
-
 import copy
+import itertools
 import sys
 from collections import deque
 
-R6_RULES = {
-    "serial_queue": True,
-    "fifo_install": True,
-    "ack_after_install": True,
-    "rewrite": True,
-    "adopt_sync": True,
-    "wal_owner": True,
-    "wal_poison": True,
-}
+TORN = "TORN"
+PARENT = "P"
 
-# design 5.9 step IDs for each (actor, pc); see the stop-point table.
+RULES = (
+    "ready_before_move",     # Op3: CURRENT durable before Op4 moves the base in
+    "x_durable_first",       # Cl5: new X durable before Cl6 retires the work dir
+    "retire_durable_first",  # Cl7: sync the parent before emptying a found retire dir
+    "sync_before_publish",   # Cl3: sync close.tmp before Cl4 renames it to X
+    "ingest_durable_first",  # In2: ingest file name durable before the In4 record
+    "export_sync",           # Ex3: sync the export file before Ex4/Ex5
+    "poison",                # A9: a failed fsync is fatal, nothing is acknowledged
+)
+R7_RULES = frozenset(RULES)
+
+# Labels the model prints. Each is a row id of the section 5.9 tables.
 STEP_IDS = {
-    # (actor, pc) -> row of the design's section 5.9 tables. "F2.S3" means
-    # common publish step S3 (fsync) of row F2. A row that two pcs share is the
-    # same row split into a disk step and an in-memory step.
-    "writer": {0: "T2", 1: "T3", 2: "T5"},
-    "flusher": {0: "F1", 1: "F1b", 2: "F1c", 3: "F1d", 4: "F1e",
-                5: "F2.S1", 6: "F2.S2", 7: "F2.S3", 8: "F2.S4", 9: "F2.S5",
-                10: "F7", 11: "F8", 12: "F9", 13: "F10", 14: "F11"},
-    "compactor": {0: "C1", 1: "C2.S1", 2: "C2.S2", 3: "C2.S3", 4: "C2.S4",
-                  5: "C2.S5", 6: "C7", 7: "C8", 8: "C8", 9: "C9", 10: "C9",
-                  11: "C10"},
-    "switcher": {0: "M1", 1: "M2a", 2: "M2b", 3: "M2c", 4: "M2d", 5: "M3a",
-                 6: "M3b", 7: "M3c", 8: "M4", 9: "M5", 10: "M6", 11: "M7",
-                 12: "M8"},
-    "ingester": {0: "I2.S1", 1: "I2.S2", 2: "I2.S3", 3: "I2.S4", 4: "I2.S5",
-                 5: "I7", 6: "I8", 7: "I8", 8: "I9", 9: "I10", 10: "I11"},
-    "closer": {0: "P5", 1: "P6", 2: "P9", 3: "P9", 4: "P10"},
+    "open": ("Op1", "Op2", "Op3", "Op4", "Op5", "Op6", "Op7"),
+    "legacy": ("Lg1", "Lg2", "Lg3", "Lg4"),
+    "commit": ("Tx2", "Tx3"),
+    "ingest": ("In2", "In4"),
+    "close": ("Cl1", "Cl2", "Cl3", "Cl4", "Cl5", "Cl6", "Cl7", "Cl8"),
+    "export": ("Ex1", "Ex2", "Ex3", "Ex4", "Ex5", "Ex6"),
 }
+ALL_STEPS = frozenset(s for steps in STEP_IDS.values() for s in steps)
+# Rows that contain an fsync, so W is injected there too.
+SYNC_STEPS = frozenset({"Op2", "Op3", "Lg1", "Lg2", "Tx3", "In2", "In4", "Cl3", "Ex3"})
+# Labels that are not rows: the model's own bookkeeping and recovery Rc1-Rc6.
+AUTO_LABELS = ("", "open-done", "Rc", "reopen")
+
+INVARIANTS = (
+    "acked_visible",      # (1) every acknowledged commit and ingest is visible
+    "ingest_complete",    # (2) an ingest record never names a missing file
+    "recovery_succeeds",  # (3) open never fails from a state the rules produce
+    "export_complete",    # (4) a reported export holds exactly the pinned rows
+    "close_leaves_x",     # (5) after close only X (and export names) remain
+)
 
 
 class RecoveryError(Exception):
-    pass
+    def __init__(self, kind, detail=""):
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
+        self.detail = detail
 
 
-# ---------------------------------------------------------------- utilities
+# ---------------------------------------------------------------- invariants
+# One function each, so a test can feed each a bad input (negative control).
 
-def freeze(value):
-    if isinstance(value, dict):
-        return tuple(sorted((k, freeze(v)) for k, v in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(freeze(v) for v in value)
-    if isinstance(value, set):
-        return tuple(sorted(freeze(v) for v in value))
-    return value
+def inv_acked_visible(acked, rows):
+    missing = sorted(set(acked) - set(rows))
+    return f"acknowledged {missing} not visible" if missing else None
 
 
-def seg_no(name):
-    return int(name.split(".")[1])
-
-
-def dir_of(name):
-    if name.startswith("wal."):
-        return "wal"
-    if name.startswith("sst.") or name.startswith("tmp."):
-        return "data"
-    return "meta"
-
-
-def bad(rec):
-    return rec[0] in ("T", "X")
-
-
-# ---------------------------------------------------------------- disk model
-
-def disk_new():
-    return {"ino": {}, "names": {}, "dnames": {}, "pend": [], "nino": 0}
-
-
-def d_create(d, name):
-    assert name not in d["names"], name
-    i = d["nino"]
-    d["nino"] += 1
-    d["ino"][i] = {"cur": [], "dur": [], "clean": None}
-    d["names"][name] = i
-    d["pend"].append(("link", name, i))
-
-
-def d_append(d, name, rec):
-    d["ino"][d["names"][name]]["cur"].append(rec)
-
-
-def d_fsync(d, name):
-    node = d["ino"][d["names"][name]]
-    c = node["clean"]
-    if c is None:
-        node["dur"] = list(node["cur"])
-    elif len(node["cur"]) > c:
-        # pages after the failed range are dirty and reach the disk; the range
-        # whose writeback failed is not written again and stays a hole
-        dur = node["dur"]
-        node["dur"] = dur + [("X",)] * max(0, c - len(dur)) + node["cur"][c:]
-
-
-def d_wbfail(d, name):
-    node = d["ino"][d["names"][name]]
-    node["clean"] = len(node["cur"])
-
-
-def d_trunc(d, name, n):
-    node = d["ino"][d["names"][name]]
-    node["cur"] = node["cur"][:n]
-    if node["clean"] is not None:
-        node["clean"] = min(node["clean"], n)
-
-
-def d_rename(d, a, b):
-    i = d["names"].pop(a)
-    d["names"][b] = i
-    d["pend"].append(("ren", a, b, i))
-
-
-def d_unlink(d, name):
-    d["names"].pop(name)
-    d["pend"].append(("unl", name))
-
-
-def d_dirsync(d, dname):
-    mine = [op for op in d["pend"] if dir_of(op[1]) == dname]
-    d["dnames"] = apply_dirops(d["dnames"], mine)
-    d["pend"] = [op for op in d["pend"] if dir_of(op[1]) != dname]
-
-
-def d_read(d, name):
-    return list(d["ino"][d["names"][name]]["cur"])
-
-
-def d_has(d, name):
-    return name in d["names"]
-
-
-def d_gc(d):
-    live = set(d["names"].values()) | set(d["dnames"].values())
-    for op in d["pend"]:
-        if op[0] in ("link", "ren"):
-            live.add(op[-1])
-    d["ino"] = {i: n for i, n in d["ino"].items() if i in live}
-
-
-def apply_dirops(names, ops):
-    names = dict(names)
-    for op in ops:
-        if op[0] == "link":
-            names[op[1]] = op[2]
-        elif op[0] == "ren":
-            # a durable rename binds the target name to the renamed inode
-            if names.get(op[1]) == op[3]:
-                names.pop(op[1])
-            names[op[2]] = op[3]
-        elif op[0] == "unl":
-            names.pop(op[1], None)
-    return names
-
-
-def content_options(node):
-    cur, dur, c = node["cur"], node["dur"], node["clean"]
-    if c is not None and len(dur) < c:
-        tail = cur[c:]
-        return [dur] + [dur + [("X",)] * (c - len(dur)) + tail[:j]
-                        for j in range(1, len(tail) + 1)]
-    if cur[: len(dur)] == dur:
-        return [cur[:j] for j in range(len(dur), len(cur) + 1)]
-    return [dur, cur]
-
-
-def power_loss_outcomes(d):
-    """Every disk that can be found after a power loss."""
-    pend = d["pend"]
-    outs = []
-    seen = set()
-    for mask in range(1 << len(pend)):
-        ops = [op for j, op in enumerate(pend) if mask >> j & 1]
-        names = apply_dirops(d["dnames"], ops)
-        key = freeze(names)
-        if key in seen:
-            continue
-        seen.add(key)
-        inos = sorted(set(names.values()))
-        combos = [[]]
-        for i in inos:
-            combos = [c + [o] for c in combos for o in content_options(d["ino"][i])]
-        for combo in combos:
-            nd = {"ino": {}, "names": dict(names), "dnames": dict(names),
-                  "pend": [], "nino": d["nino"]}
-            for i, content in zip(inos, combo):
-                nd["ino"][i] = {"cur": list(content), "dur": list(content),
-                                "clean": None}
-            outs.append(nd)
-    return outs
-
-
-# ---------------------------------------------------------------- recovery
-
-def valid_prefix(recs):
-    out = []
-    for r in recs:
-        if bad(r):
-            break
-        out.append(r)
-    return out
-
-
-def read_version(d, man):
-    """Fold a manifest into a version: files, flushed lsn, ingested files."""
-    ver = None
-    for rec in valid_prefix(d_read(d, man)):
-        if rec[0] == "snap":
-            ver = {"files": list(rec[1]), "flushed": rec[2],
-                   "ing": [list(x) for x in rec[3]]}
-        elif rec[0] == "add":
-            ver["files"] = sorted(set(ver["files"]) | {rec[1]})
-            ver["flushed"] = max(ver["flushed"], rec[2])
-        elif rec[0] == "cmp":
-            ver["files"] = sorted((set(ver["files"]) - set(rec[1])) | {rec[2]})
-        elif rec[0] == "ing":
-            if [rec[1], rec[2]] not in ver["ing"]:
-                ver["ing"] = sorted(ver["ing"] + [[rec[1], rec[2]]])
-    if ver is None:
-        raise RecoveryError("manifest without snapshot")
-    return ver
-
-
-def wal_segments(d):
-    return sorted((n for n in d["names"] if n.startswith("wal.")), key=seg_no)
-
-
-def last_lsn(recs):
-    lsns = [r[1] for r in recs[1:] if r[0] in ("C", "I", "E")]
-    return max(lsns) if lsns else recs[0][1] - 1
-
-
-def select_wal(d):
-    """Pick the authoritative WAL segments (design 5.5.1).
-
-    A recovery copy (header ``R``) counts only with its seal (``E``). The
-    newest sealed copy supersedes every segment of an older epoch.
-    Returns (authoritative, garbage, epoch of the newest sealed copy).
-    """
-    segs = wal_segments(d)
-    heads = {}
-    for s in segs:
-        recs = d_read(d, s)
-        heads[s] = None if not recs or bad(recs[0]) else recs[0]
-    # a segment with no bytes holds nothing (its header is written and synced
-    # before any record), wherever it is; a damaged header is accepted only on
-    # the newest segment
-    garbage = [s for s in segs if not d_read(d, s)]
-    segs = [s for s in segs if s not in garbage]
-    damaged = [s for s in segs if heads[s] is None]
-    if damaged:
-        if damaged != segs[-1:]:
-            raise RecoveryError("WAL segment with a damaged header before the tail")
-        garbage += damaged
-        segs = segs[:-1]
-    sealed = [s for s in segs if heads[s][0] == "R"
-              and any(r[0] == "E" for r in valid_prefix(d_read(d, s)))]
-    top = max([heads[s][2] for s in sealed] + [0])
-    keep = []
-    for s in segs:
-        h = heads[s]
-        if h[0] == "R" and s not in sealed:
-            garbage.append(s)          # unfinished recovery copy
-        elif h[2] < top:
-            garbage.append(s)          # superseded by a newer sealed copy
-        else:
-            keep.append(s)
-    return keep, garbage, top
-
-
-def check_contiguous(d, segs, flushed):
-    """Every authoritative segment starts right after the previous one ends."""
-    prev = None
-    for s in segs:
-        recs = valid_prefix(d_read(d, s))
-        head = recs[0][1]
-        if prev is None:
-            if head > flushed + 1:
-                raise RecoveryError("WAL starts after flushed_lsn + 1 (gap)")
-        elif head != prev + 1:
-            raise RecoveryError("WAL segments are not contiguous (gap)")
-        prev = last_lsn(recs)
-
-
-def recovery_plan(d, rules):
-    """Return (ops, mem) for recovery, or raise RecoveryError.
-
-    With ``rewrite`` the order is design 5.5.1 steps R1-R9: read slot, version
-    and WAL from whatever the page cache holds; check them; write the adopted
-    WAL records into a sealed copy; write the version into a new manifest and
-    CURRENT; write the slot; only then retire old WAL segments and manifests
-    and delete unreferenced files.
-    """
-    ops = []
-    slot_recs = [r for r in d_read(d, "SLOT") if not bad(r)] if d_has(d, "SLOT") else []
-    slot = slot_recs[-1][0] if slot_recs else "attached"
-    if not d_has(d, "CURRENT"):
-        raise RecoveryError("no CURRENT")
-    ptrs = valid_prefix(d_read(d, "CURRENT"))
-    if not ptrs:
-        raise RecoveryError("CURRENT is empty")
-    man = ptrs[-1][1]
-    if not d_has(d, man):
-        raise RecoveryError("CURRENT points to a missing manifest")
-    ver = read_version(d, man)
-    for f in ver["files"] + [f for f, _ in ver["ing"]]:
-        if not d_has(d, f):
-            raise RecoveryError("version references missing file " + f)
-    old_sync = rules["adopt_sync"] and not rules["rewrite"]
-    if old_sync:
-        ops += [("fsync", man), ("fsync", "CURRENT"), ("fsync", "SLOT"),
-                ("dirsync", "meta")]
-
-    segs, wal_garbage, top = select_wal(d)
-    commits = []
-    for s in list(segs):
-        recs = d_read(d, s)
-        stop = False
-        for j, rec in enumerate(recs):
-            if j == 0:
-                continue
-            if bad(rec):
-                if not rules["rewrite"]:
-                    ops.append(("trunc", s, j))
-                i = segs.index(s)
-                wal_garbage += segs[i + 1:]
-                segs = segs[: i + 1]
-                stop = True
-                break
-            if rec[0] in ("C", "I"):
-                commits.append(rec)
-        if stop:
-            break
-    # segments whose every record is already flushed are obsolete; the order
-    # in which a crash left their unlinks does not matter (design 5.5.1 R3)
-    obsolete = [s for s in segs[:-1]
-                if last_lsn(valid_prefix(d_read(d, s))) <= ver["flushed"]]
-    if obsolete:
-        wal_garbage += obsolete
-        segs = [s for s in segs if s not in obsolete]
-        commits = [r for r in commits if r[1] > ver["flushed"]]
-    if slot != "standalone":
-        if not segs:
-            raise RecoveryError("attached container without WAL (IncompleteBase)")
-        check_contiguous(d, segs, ver["flushed"])
-    elif any(r[1] > ver["flushed"] for r in commits):
-        raise RecoveryError("standalone container with newer WAL commits")
-    max_lsn = max([r[1] for r in commits] + [ver["flushed"]]
-                  + [l for _, l in ver["ing"]] + [0])
-    epoch = top + 1 if rules["rewrite"] else 0
-    max_seg = max([seg_no(s) for s in wal_segments(d)] + [0])
-    tail = [r for r in commits if r[1] > ver["flushed"]] if slot != "standalone" else []
-
-    mt = []
-    max_ing = max([l for _, l in ver["ing"]] + [0])
-    new_ing = []
-    for rec in tail:
-        mt.append([rec[2], rec[1]])
-        if rec[0] == "I" and rec[1] > max_ing:
-            if not d_has(d, rec[3]):
-                raise RecoveryError("committed ingest file missing " + rec[3])
-            new_ing.append([rec[3], rec[1]])
-    ver["ing"] = sorted(ver["ing"] + new_ing)
-
-    mem_man = man
-    if rules["rewrite"]:
-        # R4: the version as read (without ingests found only in the WAL),
-        # written again into a new manifest and CURRENT
-        base_ing = [x for x in ver["ing"] if x not in new_ing]
-        nm = "MANIFEST.%d" % (max(seg_no(n) for n in d["names"]
-                                  if n.startswith("MANIFEST.")) + 1)
-        ops += [("create", nm), ("append", nm, ("snap", tuple(ver["files"]),
-                                                 ver["flushed"],
-                                                 tuple(map(tuple, base_ing)))),
-                ("fsync", nm), ("dirsync", "meta")]
-        if d_has(d, "CURRENT.tmp"):
-            ops += [("unlink", "CURRENT.tmp")]
-        ops += [("create", "CURRENT.tmp"), ("append", "CURRENT.tmp", ("ptr", nm)),
-                ("fsync", "CURRENT.tmp"), ("rename", "CURRENT.tmp", "CURRENT"),
-                ("dirsync", "meta")]
-        mem_man = nm
-        # R5: the WAL records after that version, written again into a
-        # sealed copy that supersedes every older segment
-        new = "wal.%d" % (max_seg + 1)
-        first = valid_prefix(d_read(d, segs[0]))[0][1] if segs and slot != "standalone" \
-            else ver["flushed"] + 1
-        copied = commits if slot != "standalone" else []
-        ops += [("create", new), ("append", new, ("R", first, epoch))]
-        ops += [("append", new, r) for r in copied]
-        ops += [("append", new, ("E", max_lsn)), ("fsync", new), ("dirsync", "wal")]
-        mem_wal = new
-        # R6: ingests committed in the WAL, installed through the new manifest
-        for f, l in new_ing:
-            ops += [("append", nm, ("ing", f, l))]
-        if new_ing:
-            ops += [("fsync", nm)]
-        # R7: the usage slot, written again
-        ops += [("append", "SLOT", ("attached",)), ("fsync", "SLOT")]
-        # R8: only now retire what the new records replace
-        dead = [s for s in wal_segments(d)]
-        ops += [("unlink", s) for s in dead]
-        if dead:
-            ops.append(("dirsync", "wal"))
-        old = sorted(n for n in d["names"] if n.startswith("MANIFEST.") and n != nm)
-        ops += [("unlink", n) for n in old]
-        if old:
-            ops.append(("dirsync", "meta"))
-    else:
-        if wal_garbage:
-            ops += [("unlink", s) for s in wal_garbage] + [("dirsync", "wal")]
-        if old_sync:
-            ops += [("fsync", s) for s in segs] + [("dirsync", "wal")]
-        mem_wal = segs[-1] if segs else None
-        if slot == "standalone":
-            ops += [("unlink", s) for s in segs] + [("dirsync", "wal")]
-            new = "wal.%d" % (max_seg + 1)
-            ops += [("create", new), ("append", new, ("H", max_lsn + 1, epoch)),
-                    ("fsync", new), ("dirsync", "wal")]
-            mem_wal = new
-        for f, l in new_ing:
-            ops += [("append", man, ("ing", f, l)), ("fsync", man)]
-        if slot == "standalone":
-            ops += [("append", "SLOT", ("attached",)), ("fsync", "SLOT")]
-
-    # R9: delete files that no version references
-    keep = set(ver["files"]) | {f for f, _ in ver["ing"]}
-    garbage = sorted(n for n in d["names"] if dir_of(n) == "data" and n not in keep)
-    ops += [("unlink", g) for g in garbage]
-    if garbage:
-        ops.append(("dirsync", "data"))
-
-    mem = {"mode": "run", "ver": ver, "mt": sorted(mt), "next_lsn": max_lsn + 1,
-           "man": mem_man, "wal": mem_wal, "poison": False, "epoch": epoch,
-           "locks": {"commit": None, "queue": None}, "pend_ing": [], "imm": []}
-    return ops, mem
-
-
-def run_op(d, op):
-    kind = op[0]
-    if kind == "fsync":
-        if d_has(d, op[1]):
-            d_fsync(d, op[1])
-    elif kind == "dirsync":
-        d_dirsync(d, op[1])
-    elif kind == "trunc":
-        d_trunc(d, op[1], op[2])
-    elif kind == "unlink":
-        if d_has(d, op[1]):
-            d_unlink(d, op[1])
-    elif kind == "create":
-        d_create(d, op[1])
-    elif kind == "append":
-        d_append(d, op[1], op[2])
-    elif kind == "rename":
-        d_rename(d, op[1], op[2])
-    else:
-        raise ValueError(op)
-
-
-# ---------------------------------------------------------------- actors
-
-def actor_writer(keys):
-    return {"k": "writer", "pc": 0, "keys": list(keys), "i": 0, "lsn": 0}
-
-
-def actor_flusher():
-    return {"k": "flusher", "pc": 0}
-
-
-def actor_compactor():
-    return {"k": "compactor", "pc": 0}
-
-
-def actor_switcher():
-    return {"k": "switcher", "pc": 0}
-
-
-def actor_ingester():
-    return {"k": "ingester", "pc": 0}
-
-
-def actor_closer():
-    return {"k": "closer", "pc": 0}
-
-
-def lock(m, name, aid):
-    holder = m["locks"][name]
-    if holder is None:
-        m["locks"][name] = aid
-        return True
-    return holder == aid
-
-
-def unlock(m, name, aid):
-    assert m["locks"][name] == aid
-    m["locks"][name] = None
-
-
-def wal_append(S, rec):
-    """Append a WAL record to the active segment, creating it lazily."""
-    d, m = S["disk"], S["mem"]
-    if not d_has(d, m["wal"]):
-        d_create(d, m["wal"])
-        d_append(d, m["wal"], ("H", rec[1], m["epoch"]))
-    d_append(d, m["wal"], rec)
-
-
-def step_actor(S, aid, rules, choice):
-    """Advance actor ``aid`` by one atomic step.
-
-    Returns a list of (label, new_state) or [] when the actor is blocked.
-    ``choice`` selects a fault: ``torn`` on a WAL append, ``wbfail`` on a sync.
-    """
-    a = S["actors"][aid]
-    m, d = S["mem"], S["disk"]
-    k, pc = a["k"], a["pc"]
-    name = "%s#%d %s" % (k, aid, STEP_IDS[k].get(pc, ""))
-
-    def nxt(label, pc_to=None, done=False):
-        a["pc"] = pc_to if pc_to is not None else pc + 1
-        if done:
-            a["pc"] = "done"
-        return [(name + ": " + label, S)]
-
-    def sync(fname, pc_to=None):
-        if choice == "wbfail":
-            d_wbfail(d, fname)
-            S["ghost"]["faults"] += 1
-            m["mode"] = "halted"
-            return [(name + ": fsync %s fails with a writeback error;"
-                     " the process halts" % fname, S)]
-        d_fsync(d, fname)
-        return nxt("fsync %s" % fname, pc_to)
-
-    if k == "writer":
-        if pc == 0:
-            if a["i"] >= len(a["keys"]):
-                return nxt("finished", done=True)
-            if rules["wal_poison"] and m["poison"]:
-                return nxt("refuses commit: WAL writer is poisoned", done=True)
-            if not lock(m, "commit", aid):
-                return []
-            a["lsn"] = m["next_lsn"]
-            m["next_lsn"] += 1
-            if choice == "torn":
-                wal_append(S, ("C", a["lsn"], a["keys"][a["i"]]))
-                d["ino"][d["names"][m["wal"]]]["cur"][-1] = ("T",)
-                S["ghost"]["faults"] += 1
-                if rules["wal_poison"]:
-                    m["poison"] = True
-                unlock(m, "commit", aid)
-                a["i"] += 1
-                return nxt("torn WAL write for lsn %d fails" % a["lsn"], pc_to=0)
-            wal_append(S, ("C", a["lsn"], a["keys"][a["i"]]))
-            return nxt("append WAL commit lsn %d" % a["lsn"])
-        if pc == 1:
-            return sync(m["wal"])
-        if pc == 2:
-            key = a["keys"][a["i"]]
-            m["mt"] = sorted(m["mt"] + [[key, a["lsn"]]])
-            S["ghost"]["acked"].append(["C", key, a["lsn"]])
-            unlock(m, "commit", aid)
-            a["i"] += 1
-            return nxt("apply and ack lsn %d" % a["lsn"], pc_to=0)
-
-    if k == "flusher":
-        sst = "sst.F%d" % aid
-        tmp = "tmp.F%d" % aid
-        if pc == 0:
-            if not lock(m, "commit", aid):
-                return []
-            a["imm"] = m["mt"]
-            m["mt"] = []
-            a["upto"] = m["next_lsn"] - 1
-            a["new"] = "wal.%d" % (max(seg_no(s) for s in wal_segments(d) + [m["wal"]]) + 1)
-            if not a["imm"]:
-                unlock(m, "commit", aid)
-                return nxt("nothing to flush", done=True)
-            m["wal"] = a["new"]
-            m["imm"] = m["imm"] + [aid]
-            m["mt_imm"] = m.get("mt_imm", {})
-            m["mt_imm"][str(aid)] = a["imm"]
-            if rules["wal_owner"]:
-                return nxt("switch memtable up to lsn %d" % a["upto"])
-            unlock(m, "commit", aid)
-            return nxt("switch memtable up to lsn %d (new WAL created lazily)"
-                       % a["upto"], pc_to=5)
-        if pc == 1:
-            d_create(d, a["new"])
-            return nxt("create %s" % a["new"])
-        if pc == 2:
-            d_append(d, a["new"], ("H", a["upto"] + 1, m["epoch"]))
-            return nxt("write header of %s" % a["new"])
-        if pc == 3:
-            return sync(a["new"])
-        if pc == 4:
-            d_dirsync(d, "wal")
-            unlock(m, "commit", aid)
-            return nxt("dirsync wal (new WAL segment owns the tail)")
-        if pc == 5:
-            d_create(d, tmp)
-            return nxt("create %s" % tmp)
-        if pc == 6:
-            d_append(d, tmp, ("rows", tuple(map(tuple, a["imm"]))))
-            return nxt("write rows to %s" % tmp)
-        if pc == 7:
-            return sync(tmp)
-        if pc == 8:
-            d_rename(d, tmp, sst)
-            return nxt("rename %s -> %s" % (tmp, sst))
-        if pc == 9:
-            d_dirsync(d, "data")
-            return nxt("dirsync data")
-        if pc == 10:
-            if not lock(m, "queue", aid):
-                return []
-            if rules["fifo_install"] and m["imm"][0] != aid:
-                unlock(m, "queue", aid)
-                return []
-            d_append(d, m["man"], ("add", sst, a["upto"]))
-            a["man"] = m["man"]
-            return nxt("append Flush edit to %s" % m["man"])
-        if pc == 11:
-            return sync(a["man"])
-        if pc == 12:
-            m["ver"]["files"] = sorted(set(m["ver"]["files"]) | {sst})
-            m["ver"]["flushed"] = max(m["ver"]["flushed"], a["upto"])
-            m["imm"] = [x for x in m["imm"] if x != aid]
-            m["mt_imm"].pop(str(aid))
-            unlock(m, "queue", aid)
-            keep = min([m["ver"]["flushed"] + 1] + m["pend_ing"])
-            dead = []
-            for s in wal_segments(d):
-                if s == m["wal"]:
-                    continue
-                recs = valid_prefix(d_read(d, s))
-                if recs and last_lsn(recs) < keep:
-                    dead.append(s)
-            a["dead"] = dead
-            return nxt("install version (flushed_lsn %d)" % a["upto"])
-        if pc == 13:
-            if not a["dead"]:
-                return nxt("no WAL segment to retire", done=True)
-            s = a["dead"].pop(0)
-            if d_has(d, s):
-                d_unlink(d, s)
-            return nxt("retire %s" % s, pc_to=13 if a["dead"] else 14)
-        if pc == 14:
-            d_dirsync(d, "wal")
-            return nxt("dirsync wal", done=True)
-
-    if k == "compactor":
-        out = "sst.C%d" % aid
-        tmp = "tmp.C%d" % aid
-        if pc == 0:
-            if len(m["ver"]["files"]) < 2:
-                return nxt("nothing to compact", done=True)
-            a["inputs"] = m["ver"]["files"][:2]
-            rows = []
-            for f in a["inputs"]:
-                for r in d_read(d, f):
-                    rows += [list(x) for x in r[1]]
-            a["rows"] = sorted(rows)
-            return nxt("pick %s" % ",".join(a["inputs"]))
-        if pc == 1:
-            d_create(d, tmp)
-            return nxt("create %s" % tmp)
-        if pc == 2:
-            d_append(d, tmp, ("rows", tuple(map(tuple, a["rows"]))))
-            return nxt("write rows")
-        if pc == 3:
-            return sync(tmp)
-        if pc == 4:
-            d_rename(d, tmp, out)
-            return nxt("rename %s -> %s" % (tmp, out))
-        if pc == 5:
-            d_dirsync(d, "data")
-            return nxt("dirsync data")
-        if pc == 6:
-            if not lock(m, "queue", aid):
-                return []
-            d_append(d, m["man"], ("cmp", tuple(a["inputs"]), out))
-            a["man"] = m["man"]
-            return nxt("append Compaction edit to %s" % m["man"])
-        if pc == 7:
-            return sync(a["man"])
-        if pc == 8:
-            m["ver"]["files"] = sorted((set(m["ver"]["files"]) - set(a["inputs"]))
-                                       | {out})
-            unlock(m, "queue", aid)
-            return nxt("install version")
-        if pc in (9, 10):
-            f = a["inputs"][pc - 9]
-            d_unlink(d, f)
-            return nxt("delete input %s" % f)
-        if pc == 11:
-            d_dirsync(d, "data")
-            return nxt("dirsync data", done=True)
-
-    if k == "switcher":
-        if pc == 0:
-            if rules["serial_queue"] and not lock(m, "queue", aid):
-                return []
-            a["snap"] = copy.deepcopy(m["ver"])
-            a["old"] = m["man"]
-            a["new"] = "MANIFEST.%d" % (max(seg_no(n) for n in d["names"]
-                                            if n.startswith("MANIFEST.")) + 1)
-            return nxt("take snapshot of the version for %s" % a["new"])
-        if pc == 1:
-            d_create(d, a["new"])
-            return nxt("create %s" % a["new"])
-        if pc == 2:
-            s = a["snap"]
-            d_append(d, a["new"], ("snap", tuple(s["files"]), s["flushed"],
-                                   tuple(map(tuple, s["ing"]))))
-            return nxt("write snapshot")
-        if pc == 3:
-            return sync(a["new"])
-        if pc == 4:
-            d_dirsync(d, "meta")
-            return nxt("dirsync meta")
-        if pc == 5:
-            if d_has(d, "CURRENT.tmp"):
-                d_unlink(d, "CURRENT.tmp")
-            d_create(d, "CURRENT.tmp")
-            return nxt("create CURRENT.tmp")
-        if pc == 6:
-            d_append(d, "CURRENT.tmp", ("ptr", a["new"]))
-            return nxt("write pointer")
-        if pc == 7:
-            return sync("CURRENT.tmp")
-        if pc == 8:
-            d_rename(d, "CURRENT.tmp", "CURRENT")
-            return nxt("rename CURRENT.tmp -> CURRENT")
-        if pc == 9:
-            d_dirsync(d, "meta")
-            return nxt("dirsync meta (CURRENT published)")
-        if pc == 10:
-            if not lock(m, "queue", aid):
-                return []
-            m["man"] = a["new"]
-            unlock(m, "queue", aid)
-            return nxt("switch the append target to %s" % a["new"])
-        if pc == 11:
-            d_unlink(d, a["old"])
-            return nxt("delete %s" % a["old"])
-        if pc == 12:
-            d_dirsync(d, "meta")
-            return nxt("dirsync meta", done=True)
-
-    if k == "ingester":
-        sst = "sst.I%d" % aid
-        tmp = "tmp.I%d" % aid
-        early = not rules["ack_after_install"]
-        if pc == 0:
-            d_create(d, tmp)
-            return nxt("create %s" % tmp)
-        if pc == 1:
-            d_append(d, tmp, ("rows", (("x", None),)))
-            return nxt("write rows")
-        if pc == 2:
-            return sync(tmp)
-        if pc == 3:
-            d_rename(d, tmp, sst)
-            return nxt("rename %s -> %s" % (tmp, sst))
-        if pc == 4:
-            d_dirsync(d, "data")
-            return nxt("dirsync data (IngestReady)")
-        if pc == 5:
-            if rules["wal_poison"] and m["poison"]:
-                return nxt("refuses commit: WAL writer is poisoned", done=True)
-            if not lock(m, "commit", aid):
-                return []
-            a["lsn"] = m["next_lsn"]
-            m["next_lsn"] += 1
-            S["ghost"]["ingests"].append([sst, a["lsn"]])
-            if choice == "torn":
-                wal_append(S, ("I", a["lsn"], "i", sst))
-                d["ino"][d["names"][m["wal"]]]["cur"][-1] = ("T",)
-                S["ghost"]["faults"] += 1
-                if rules["wal_poison"]:
-                    m["poison"] = True
-                unlock(m, "commit", aid)
-                return nxt("torn WAL write for ingest lsn %d fails" % a["lsn"],
-                           done=True)
-            wal_append(S, ("I", a["lsn"], "i", sst))
-            return nxt("append WAL ingest commit lsn %d" % a["lsn"])
-        if pc == 6:
-            r = sync(m["wal"])
-            if m["mode"] == "run":
-                m["pend_ing"] = sorted(m["pend_ing"] + [a["lsn"]])
-            return r
-        if pc == 7:
-            if early:
-                # r5 model order: acknowledge and release before the install
-                m["mt"] = sorted(m["mt"] + [["i", a["lsn"]]])
-                S["ghost"]["acked"].append(["I", sst, a["lsn"]])
-                unlock(m, "commit", aid)
-                return nxt("ack ingest lsn %d before install" % a["lsn"])
-            return nxt("prepare rows of ingest lsn %d (not yet visible)" % a["lsn"])
-        if pc == 8:
-            if not lock(m, "queue", aid):
-                return []
-            d_append(d, m["man"], ("ing", sst, a["lsn"]))
-            a["man"] = m["man"]
-            return nxt("append Ingest edit to %s" % m["man"])
-        if pc == 9:
-            return sync(a["man"])
-        if pc == 10:
-            m["ver"]["ing"] = sorted(m["ver"]["ing"] + [[sst, a["lsn"]]])
-            m["pend_ing"].remove(a["lsn"])
-            unlock(m, "queue", aid)
-            if early:
-                return nxt("install version", done=True)
-            m["mt"] = sorted(m["mt"] + [["i", a["lsn"]]])
-            S["ghost"]["acked"].append(["I", sst, a["lsn"]])
-            unlock(m, "commit", aid)
-            return nxt("install version, publish and ack ingest lsn %d" % a["lsn"],
-                       done=True)
-
-    if k == "closer":
-        if pc == 0:
-            others = [b for j, b in enumerate(S["actors"])
-                      if j != aid and b["pc"] != "done"]
-            # close quiesces first: background work ends and the memtable is
-            # flushed before the usage slot changes (design 5.7 close)
-            if others or m["mt"] or not lock(m, "commit", aid):
-                return []
-            d_append(d, "SLOT", ("standalone",))
-            return nxt("write Standalone usage slot")
-        if pc == 1:
-            return sync("SLOT")
-        if pc == 2:
-            a["segs"] = wal_segments(d)
-            return nxt("list WAL segments")
-        if pc == 3:
-            if a["segs"]:
-                s = a["segs"].pop(0)
-                d_unlink(d, s)
-                return nxt("prune %s" % s, pc_to=3)
-            return nxt("all WAL segments pruned")
-        if pc == 4:
-            d_dirsync(d, "wal")
-            m["mode"] = "down"
-            return nxt("dirsync wal (closed)", done=True)
-
-    raise AssertionError((k, pc))
-
-
-# ---------------------------------------------------------------- checking
-
-def visible_rows(d, mem):
-    rows = set()
-    for f in mem["ver"]["files"]:
-        for rec in d_read(d, f):
-            rows |= {tuple(r) for r in rec[1]}
-    for f, lsn in mem["ver"]["ing"]:
-        for rec in d_read(d, f):
-            rows |= {(r[0], lsn) for r in rec[1]}
-    rows |= {tuple(r) for r in mem["mt"]}
-    for imm in mem.get("mt_imm", {}).values():
-        rows |= {tuple(r) for r in imm}
-    return rows
-
-
-def check_acked(S, rows, when):
-    for kind, a, b in S["ghost"]["acked"]:
-        if kind == "C" and (a, b) not in rows:
-            return "acknowledged commit %s: key %s lsn %d" % (when, a, b)
-        if kind == "I" and (("x", b) not in rows or ("i", b) not in rows):
-            return "acknowledged ingest %s: lsn %d" % (when, b)
+def inv_ingest_complete(error):
+    if error is not None and error.kind == "IngestMissing":
+        return f"ingest record without its file ({error.detail})"
     return None
 
 
-def check_running(S):
-    """While the process runs, what was acknowledged is visible."""
-    if S["mem"]["mode"] != "run":
+def inv_recovery_succeeds(error):
+    if error is not None and error.kind != "IngestMissing":
+        return f"open failed: {error}"
+    return None
+
+
+def inv_export_complete(expected, dest_content):
+    if expected is None:
         return None
-    return check_acked(S, visible_rows(S["disk"], S["mem"]), "not visible while open")
-
-
-def check_final(S, rules):
-    """Open the database from the disk as it is and check the invariants."""
-    d = copy.deepcopy(S["disk"])
-    try:
-        ops, mem = recovery_plan(d, rules)
-    except RecoveryError as e:
-        return "recovery fails on a healthy history: %s" % e
-    for op in ops:
-        run_op(d, op)
-    rows = visible_rows(d, mem)
-    msg = check_acked(S, rows, "lost")
-    if msg:
-        return msg
-    for f, lsn in S["ghost"]["ingests"]:
-        if (("x", lsn) in rows) != (("i", lsn) in rows):
-            return "ingest lsn %d only partly visible" % lsn
-    if rows and mem["next_lsn"] <= max(l for _, l in rows):
-        return "next lsn %d would reuse a visible lsn" % mem["next_lsn"]
+    if dest_content != ("X", "E", None, expected):
+        return f"export reported done but the destination is {dest_content!r}"
     return None
 
 
-# ---------------------------------------------------------------- explorer
+def inv_close_leaves_x(names, x_content, acked):
+    extra = sorted(set(names) - {"X", "dest", "dtmp"})
+    if extra:
+        return f"after close the parent still holds {extra}"
+    if not (isinstance(x_content, tuple) and x_content[0] == "X"):
+        return f"after close X is {x_content!r}"
+    return inv_acked_visible(acked, x_content[3])
 
-FAULT_STEPS = {
-    "writer": {0: "torn", 1: "wbfail"},
-    "ingester": {5: "torn", 6: "wbfail", 9: "wbfail"},
-    "compactor": {7: "wbfail"},
-    "flusher": {11: "wbfail"},
-}
+
+# ---------------------------------------------------------------- disk
+
+def new_disk():
+    return {"dirs": {PARENT: {}}, "pend": [], "files": {}, "next": 0}
 
 
-def successors(S, rules, cfg):
-    m = S["mem"]
-    out = []
-    if m["mode"] == "failed":
-        return out
-    can_crash = S["ghost"]["crashes"] < cfg["crashes"]
-    if m["mode"] == "recover":
-        a = S["actors"][0]
-        if a["pc"] == 0:
-            T = copy.deepcopy(S)
-            try:
-                ops, mem = recovery_plan(T["disk"], rules)
-                T["actors"][0] = {"k": "rec", "pc": 1, "ops": ops, "mem": mem}
-                out.append(("recovery: read and plan %d operations" % len(ops), T))
-            except RecoveryError as e:
-                T["mem"]["mode"] = "failed"
-                T["ghost"]["error"] = str(e)
-                out.append(("recovery fails: %s" % e, T))
+def _new_id(disk, prefix):
+    disk["next"] += 1
+    return f"{prefix}{disk['next']}"
+
+
+def _apply(dirs, op):
+    kind = op["k"]
+    if kind == "link":
+        dirs[op["d"]][op["n"]] = op["o"]
+    elif kind == "unlink":
+        if dirs[op["d"]].get(op["n"]) == op["o"]:
+            del dirs[op["d"]][op["n"]]
+    else:
+        if dirs[op["d1"]].get(op["n1"]) == op["o"]:
+            del dirs[op["d1"]][op["n1"]]
+        dirs[op["d2"]][op["n2"]] = op["o"]
+
+
+def _touch(op):
+    if op["k"] == "rename":
+        return (op["d1"],) if op["d1"] == op["d2"] else (op["d1"], op["d2"])
+    return (op["d"],)
+
+
+def vdirs(disk):
+    dirs = {d: dict(m) for d, m in disk["dirs"].items()}
+    for op in disk["pend"]:
+        _apply(dirs, op)
+    return dirs
+
+
+def lookup(disk, d, name):
+    return vdirs(disk).get(d, {}).get(name)
+
+
+def d_create(disk, d, name, content):
+    oid = _new_id(disk, "f")
+    disk["files"][oid] = {"dur": None, "vol": content, "lost": False}
+    disk["pend"].append({"k": "link", "d": d, "n": name, "o": oid, "s": []})
+    return oid
+
+
+def d_mkdir(disk, d, name):
+    oid = _new_id(disk, "d")
+    disk["dirs"][oid] = {}
+    disk["pend"].append({"k": "link", "d": d, "n": name, "o": oid, "s": []})
+    return oid
+
+
+def d_append(disk, oid, record):
+    disk["files"][oid]["vol"] = disk["files"][oid]["vol"] + (record,)
+
+
+def d_fsync(disk, oid, fail=False):
+    f = disk["files"][oid]
+    if fail:
+        f["lost"] = True
+        return False
+    if not f["lost"]:
+        f["dur"] = f["vol"]
+    return True
+
+
+def d_rename(disk, d1, n1, d2, n2):
+    """No-replace rename (section 5.8): fails when the destination exists."""
+    view = vdirs(disk)
+    if n2 in view[d2]:
+        return False
+    disk["pend"].append({"k": "rename", "d1": d1, "n1": n1, "d2": d2, "n2": n2,
+                         "o": view[d1][n1], "s": []})
+    return True
+
+
+def d_unlink(disk, d, name):
+    oid = vdirs(disk)[d][name]
+    disk["pend"].append({"k": "unlink", "d": d, "n": name, "o": oid, "s": []})
+
+
+def d_dsync(disk, d):
+    for op in disk["pend"]:
+        if d in _touch(op) and d not in op["s"]:
+            op["s"].append(d)
+    keep = []
+    for op in disk["pend"]:
+        if set(_touch(op)) <= set(op["s"]):
+            _apply(disk["dirs"], op)
         else:
-            T = copy.deepcopy(S)
-            ra = T["actors"][0]
-            if ra["pc"] - 1 < len(ra["ops"]):
-                op = ra["ops"][ra["pc"] - 1]
-                run_op(T["disk"], op)
-                ra["pc"] += 1
-                out.append(("recovery: %s" % " ".join(map(str, op)), T))
+            keep.append(op)
+    disk["pend"] = keep
+
+
+def _reachable(dirs):
+    seen, todo = set(), [PARENT]
+    while todo:
+        d = todo.pop()
+        if d in seen:
+            continue
+        seen.add(d)
+        for oid in dirs.get(d, {}).values():
+            if oid in dirs:
+                todo.append(oid)
             else:
-                T["mem"] = ra["mem"]
-                T["actors"] = []
-                if not T["ghost"]["resumed"] and cfg["after"]:
-                    T["ghost"]["resumed"] = True
-                    T["actors"] = [copy.deepcopy(x) for x in cfg["after"]]
-                out.append(("recovery: open for writes", T))
-    elif m["mode"] == "run":
-        for aid, a in enumerate(S["actors"]):
-            if a["pc"] == "done":
-                continue
-            choices = [None]
-            fault = FAULT_STEPS.get(a["k"], {}).get(a["pc"])
-            if fault and fault in cfg["fault_kinds"] and S["ghost"]["faults"] < cfg["faults"]:
-                choices.append(fault)
-            for c in choices:
-                T = copy.deepcopy(S)
-                out += step_actor(T, aid, rules, c)
-    if can_crash and m["mode"] in ("run", "recover", "down", "halted"):
-        T = copy.deepcopy(S)
-        T["ghost"]["crashes"] += 1
-        T["mem"] = {"mode": "recover"}
-        T["actors"] = [{"k": "rec", "pc": 0}]
-        out.append(("CRASH K (process killed)", T))
-        for i, nd in enumerate(power_loss_outcomes(S["disk"])):
-            T = copy.deepcopy(S)
-            T["ghost"]["crashes"] += 1
-            T["disk"] = nd
-            T["mem"] = {"mode": "recover"}
-            T["actors"] = [{"k": "rec", "pc": 0}]
-            out.append(("CRASH P (power loss, outcome %d)" % i, T))
-    for _, T in out:
-        d_gc(T["disk"])
+                seen.add(oid)
+    return seen
+
+
+def _names(disk):
+    """oid -> path for labels."""
+    out = {PARENT: "P"}
+    for dirs in (disk["dirs"], vdirs(disk)):
+        todo = [PARENT]
+        while todo:
+            d = todo.pop()
+            for name, oid in sorted(dirs.get(d, {}).items()):
+                if oid not in out:
+                    out[oid] = name if d == PARENT else f"{out[d]}/{name}"
+                    if oid in dirs:
+                        todo.append(oid)
     return out
 
 
-def explore(scenario, rules, limit=3_000_000):
-    """Breadth-first search. Returns (states, trace or None, message)."""
-    S0 = scenario["init"]()
-    cfg = {"crashes": scenario.get("crashes", 2), "faults": scenario.get("faults", 0),
-           "fault_kinds": scenario.get("fault_kinds", ("torn", "wbfail")),
-           "after": scenario.get("after", [])}
-    k0 = freeze(S0)
-    parent = {k0: None}
-    queue = deque([S0])
-    while queue:
-        S = queue.popleft()
-        key = freeze(S)
-        msg = None
-        if S["mem"]["mode"] == "failed":
-            msg = "recovery fails on a healthy history: %s" % S["ghost"]["error"]
-        if not msg:
-            msg = check_running(S)
-        succ = [] if msg else successors(S, rules, cfg)
-        if not msg:
-            mode = S["mem"]["mode"]
-            active = [a for a in S.get("actors", []) if a["pc"] != "done"]
-            progress = [x for x in succ if not x[0].startswith("CRASH")]
-            if mode in ("run", "down", "halted") and not progress:
-                if active and mode == "run":
-                    msg = "deadlock: %s cannot proceed" % ", ".join(
-                        a["k"] for a in active)
-                else:
-                    msg = check_final(S, rules)
-        if msg:
-            trace = []
-            while parent[key] is not None:
-                key, label = parent[key]
-                trace.append(label)
-            return len(parent), list(reversed(trace)), msg
-        for label, T in succ:
-            kt = freeze(T)
-            if kt not in parent:
-                parent[kt] = (key, label)
-                queue.append(T)
-                if len(parent) > limit:
-                    raise RuntimeError("state limit exceeded")
-    return len(parent), None, None
+def _op_text(op, names):
+    if op["k"] == "rename":
+        return f"{names.get(op['d1'], '?')}:{op['n1']}>{names.get(op['d2'], '?')}:{op['n2']}"
+    return f"{'+' if op['k'] == 'link' else '-'}{names.get(op['d'], '?')}:{op['n']}"
+
+
+def _is_wal(content):
+    return isinstance(content, tuple) and (content == () or isinstance(content[0], tuple))
+
+
+def power_loss(disk):
+    """Every state P can leave, as (label, disk)."""
+    pend = disk["pend"]
+    names = _names(disk)
+    touch = {}
+    for i, op in enumerate(pend):
+        for d in _touch(op):
+            touch.setdefault(d, []).append(i)
+    out = []
+    for mask in range(1 << len(pend)):
+        kept = [bool(mask >> i & 1) for i in range(len(pend))]
+        if not all([kept[i] for i in idx] == sorted([kept[i] for i in idx], reverse=True)
+                   for idx in touch.values()):
+            continue  # per directory, only a prefix of its pending operations survives
+        dirs = {d: dict(m) for d, m in disk["dirs"].items()}
+        for i, op in enumerate(pend):
+            if kept[i]:
+                _apply(dirs, op)
+        live = _reachable(dirs)
+        lost_ops = [_op_text(op, names) for i, op in enumerate(pend) if not kept[i]]
+        choices = []
+        for oid in sorted(f for f in disk["files"] if f in live):
+            f = disk["files"][oid]
+            if f["dur"] == f["vol"] or f["lost"]:
+                continue
+            if _is_wal(f["vol"]):
+                start = len(f["dur"]) if f["dur"] else 0
+                opts = ([None] if f["dur"] is None else []) + \
+                    [f["vol"][:k] for k in range(start, len(f["vol"]) + 1)]
+            else:
+                opts = [f["dur"], f["vol"], TORN]
+            choices.append((oid, opts))
+        for combo in itertools.product(*[opts for _, opts in choices]):
+            files = {oid: {"dur": f["dur"], "vol": f["dur"], "lost": False}
+                     for oid, f in disk["files"].items() if oid in live}
+            text = []
+            for (oid, _), val in zip(choices, combo):
+                files[oid]["dur"] = files[oid]["vol"] = val
+                if val != disk["files"][oid]["dur"]:
+                    what = (f"{len(val)} records" if _is_wal(val) else
+                            "torn" if val == TORN else "written" if val is not None else "empty")
+                    text.append(f"{names.get(oid, oid)} {what}")
+            nd = {"dirs": {d: m for d, m in dirs.items() if d in live},
+                  "pend": [], "files": files, "next": disk["next"]}
+            label = "P"
+            if lost_ops:
+                label += "[lost " + ", ".join(lost_ops) + "]"
+            if text:
+                label += "[" + ", ".join(text) + "]"
+            out.append((label, nd))
+    return out
+
+
+def normalize(disk):
+    """Renames objects in a canonical order and drops unreachable ones."""
+    order = []
+
+    def visit(dirs, d):
+        for name in sorted(dirs.get(d, {})):
+            oid = dirs[d][name]
+            if oid not in order:
+                order.append(oid)
+                if oid in dirs:
+                    visit(dirs, oid)
+
+    visit(disk["dirs"], PARENT)
+    visit(vdirs(disk), PARENT)
+    for op in disk["pend"]:
+        for key in ("o", "d", "d1", "d2"):
+            if key in op and op[key] != PARENT and op[key] not in order:
+                order.append(op[key])
+                if op[key] in disk["dirs"]:
+                    visit(disk["dirs"], op[key])
+    ren = {PARENT: PARENT}
+    for i, oid in enumerate(order):
+        ren[oid] = ("d" if oid in disk["dirs"] else "f") + str(i)
+    out = {"dirs": {}, "pend": [], "files": {}, "next": len(order)}
+    for d, m in disk["dirs"].items():
+        if d in ren:
+            out["dirs"][ren[d]] = {n: ren[o] for n, o in m.items() if o in ren}
+    for oid, f in disk["files"].items():
+        if oid in ren:
+            out["files"][ren[oid]] = dict(f)
+    for op in disk["pend"]:
+        nop = dict(op)
+        for key in ("o", "d", "d1", "d2"):
+            if key in nop:
+                nop[key] = ren[nop[key]]
+        nop["s"] = sorted(ren[d] for d in op["s"])
+        out["pend"].append(nop)
+    return out
+
+
+def freeze(x):
+    if isinstance(x, dict):
+        return tuple(sorted((k, freeze(v)) for k, v in x.items()))
+    if isinstance(x, (list, tuple)):
+        return tuple(freeze(v) for v in x)
+    return x
+
+
+# ---------------------------------------------------------------- reading
+
+def read(disk, d, name):
+    oid = lookup(disk, d, name)
+    if oid is None:
+        return None
+    if oid in disk["dirs"]:
+        return "DIR"
+    return disk["files"][oid]["vol"]
+
+
+def child(disk, name):
+    return lookup(disk, PARENT, name)
+
+
+def valid_db_file(content):
+    return isinstance(content, tuple) and bool(content) and content[0] in ("X", "X8")
+
+
+def tmp_complete(disk):
+    cur = read(disk, child(disk, "tmp"), "CURRENT")
+    return isinstance(cur, tuple) and cur[0] == "CUR"
+
+
+def recover_run(disk):
+    """Rc1-Rc4: returns (rows, run_id, records) or raises RecoveryError."""
+    run = child(disk, "run")
+    cur = read(disk, run, "CURRENT")
+    if not (isinstance(cur, tuple) and cur[0] == "CUR"):
+        raise RecoveryError("NoCurrent", repr(cur))
+    _, run_id, base_ident, legacy_ident = cur
+    rows = set()
+    for name, ident in (("base", base_ident), ("legacy", legacy_ident)):
+        if ident is None:
+            continue
+        got = read(disk, run, name)
+        if got != ident:
+            raise RecoveryError("MissingFile", f"{name} is {got!r}")
+        rows |= set(ident[-1])
+    wal = read(disk, run, "wal")
+    if not _is_wal(wal):
+        raise RecoveryError("MissingFile", f"wal is {wal!r}")
+    for rec in wal:
+        if rec[0] == "row":
+            rows.add(rec[1])
+        else:
+            if read(disk, run, rec[1]) != ("F", rec[1]):
+                raise RecoveryError("IngestMissing", rec[1])
+            rows.add("i1")
+    x = read(disk, PARENT, "X")
+    if x is not None and not (isinstance(x, tuple) and x[0] == "X" and x[2] == run_id):
+        raise RecoveryError("AmbiguousRun", f"X beside the work dir is {x!r}")
+    return tuple(sorted(rows)), run_id, wal
 
 
 # ---------------------------------------------------------------- scenarios
 
-def base(files=(), rows=None, flushed=0, acked=()):
-    d = disk_new()
-    d_create(d, "SLOT")
-    d_append(d, "SLOT", ("attached",))
-    for f in files:
-        d_create(d, f)
-        d_append(d, f, ("rows", tuple(rows[f])))
-    d_create(d, "MANIFEST.1")
-    d_append(d, "MANIFEST.1", ("snap", tuple(files), flushed, ()))
-    d_create(d, "CURRENT")
-    d_append(d, "CURRENT", ("ptr", "MANIFEST.1"))
-    d_create(d, "wal.1")
-    d_append(d, "wal.1", ("H", flushed + 1, 0))
-    for name in list(d["names"]):
-        d_fsync(d, name)
-    for dname in ("meta", "wal", "data"):
-        d_dirsync(d, dname)
-    mem = {"mode": "run",
-           "ver": {"files": sorted(files), "flushed": flushed, "ing": []},
-           "mt": [], "next_lsn": flushed + 1, "man": "MANIFEST.1",
-           "wal": "wal.1", "poison": False, "epoch": 0,
-           "locks": {"commit": None, "queue": None}, "pend_ing": [], "imm": []}
-    return {"disk": d, "mem": mem, "actors": [],
-            "ghost": {"acked": [list(a) for a in acked], "ingests": [],
-                      "crashes": 0, "faults": 0, "error": None, "resumed": False}}
+def init_single():
+    disk = new_disk()
+    oid = d_create(disk, PARENT, "X", ("X", "U", "Rold", ("a",)))
+    d_fsync(disk, oid)
+    d_dsync(disk, PARENT)
+    return disk
 
 
-def with_actors(S, *actors):
-    S["actors"] = list(actors)
-    return S
+def init_legacy():
+    disk = new_disk()
+    a = d_create(disk, PARENT, "X", ("X8", "U", None, ("a",)))
+    b = d_create(disk, PARENT, "Xd", ("L", ("b",)))
+    d_fsync(disk, a)
+    d_fsync(disk, b)
+    d_dsync(disk, PARENT)
+    return disk
 
 
-def committed(S, key):
-    """Run one commit to completion during setup."""
-    m, d = S["mem"], S["disk"]
-    lsn = m["next_lsn"]
-    m["next_lsn"] += 1
-    d_append(d, m["wal"], ("C", lsn, key))
-    d_fsync(d, m["wal"])
-    m["mt"] = sorted(m["mt"] + [[key, lsn]])
-    S["ghost"]["acked"].append(["C", key, lsn])
-    return S
-
-
-TWO_FILES = dict(files=("sst.A", "sst.B"),
-                 rows={"sst.A": (("a", 1),), "sst.B": (("b", 2),)},
-                 flushed=2, acked=(("C", "a", 1), ("C", "b", 2)))
-
-R2_OFF = {"rewrite": False, "adopt_sync": False}
-
+# name: (initial disk, actors per process life, reopen after close,
+#        K/P budget, W budget, what it checks)
 SCENARIOS = {
-    "ingest-adoption": {
-        "doc": "r4 Blocker: kill, recovery adopts an unsynced ingest commit, power loss",
-        "off": R2_OFF, "expect": "only partly visible",
-        "init": lambda: with_actors(base(), actor_ingester()),
-        "after": [actor_writer(["z"])],
-    },
-    "recovery-delete": {
-        "doc": "r4 Blocker: recovery deletes inputs of an unsynced Compaction edit",
-        "off": R2_OFF, "expect": "missing file",
-        "init": lambda: with_actors(base(**TWO_FILES), actor_compactor()),
-    },
-    "close-prune": {
-        "doc": "r4 Blocker: recovery prunes the WAL on an unsynced Standalone slot",
-        "off": R2_OFF, "expect": "IncompleteBase",
-        "init": lambda: with_actors(base(), actor_closer()),
-    },
-    "wbfail-ingest": {
-        "doc": "r5 Blocker 1: writeback error on the ingest commit, kill, recovery, power loss",
-        "off": {"rewrite": False}, "expect": "only partly visible",
-        "faults": 1, "fault_kinds": ("wbfail",),
-        "init": lambda: with_actors(base(), actor_ingester()),
-    },
-    "wbfail-compact": {
-        "doc": "r5 Blocker 1: writeback error on a Compaction edit, kill, recovery deletes inputs, power loss",
-        "off": {"rewrite": False}, "expect": "missing file",
-        "faults": 1, "fault_kinds": ("wbfail",),
-        "init": lambda: with_actors(base(**TWO_FILES), actor_compactor()),
-    },
-    "wbfail-resume": {
-        "doc": "r5 Blocker 1: writeback error on a commit, recovery, more commits, power loss",
-        "off": {"rewrite": False}, "expect": "acknowledged commit",
-        "faults": 1, "fault_kinds": ("wbfail",),
-        "init": lambda: with_actors(committed(base(), "a"), actor_writer(["b"])),
-        "after": [actor_writer(["c"])],
-    },
-    "switch-vs-flush": {
-        "doc": "r4 Blocker: manifest switch copies the version while Flush retires the WAL",
-        "off": {"serial_queue": False}, "expect": "gap",
-        "crashes": 1,
-        "init": lambda: with_actors(committed(base(), "a"), actor_flusher(),
-                                    actor_switcher()),
-    },
-    "ingest-ack": {
-        "doc": "r5 High: an ingest acknowledged before it is installed",
-        "off": {"ack_after_install": False}, "expect": "acknowledged ingest not visible",
-        "crashes": 0,
-        "init": lambda: with_actors(base(), actor_ingester(), actor_writer(["z"])),
-    },
-    "two-flushes": {
-        "doc": "r5 Medium: two Flushes installed out of memtable order",
-        "off": {"fifo_install": False}, "expect": "acknowledged commit",
-        "crashes": 1,
-        "init": lambda: with_actors(committed(base(), "a"), actor_flusher(),
-                                    actor_writer(["b"]), actor_flusher()),
-    },
-    "active-wal": {
-        "doc": "r4 High: Flush retires the only WAL segment before the next one exists",
-        "off": {"wal_owner": False}, "expect": "IncompleteBase",
-        "crashes": 1,
-        "init": lambda: with_actors(committed(base(), "a"), actor_flusher()),
-    },
-    "torn-write": {
-        "doc": "r4 High: a commit acked after a torn WAL record; resume after recovery",
-        "off": {"wal_poison": False}, "expect": "acknowledged commit",
-        "crashes": 1, "faults": 1, "fault_kinds": ("torn",),
-        "init": lambda: with_actors(base(), actor_writer(["a", "b"])),
-        "after": [actor_writer(["c"])],
-    },
-    "torn-ingest": {
-        "doc": "a torn WAL write of an ingest commit, then a commit",
-        "crashes": 1, "faults": 1, "fault_kinds": ("torn",),
-        "init": lambda: with_actors(base(), actor_ingester(), actor_writer(["b"])),
-    },
-    "ingest-flush": {
-        "doc": "ingest and Flush in parallel with two crashes",
-        "init": lambda: with_actors(committed(base(), "c"), actor_ingester(),
-                                    actor_flusher()),
-    },
-    "compact-ingest": {
-        "doc": "Compaction and ingest in parallel with two crashes",
-        "init": lambda: with_actors(base(**TWO_FILES), actor_compactor(),
-                                    actor_ingester()),
-    },
-    "writer-ingest-switch": {
-        "doc": "commits, ingest and manifest switch in parallel with two crashes",
-        "init": lambda: with_actors(base(), actor_writer(["a"]), actor_ingester(),
-                                    actor_switcher()),
-    },
-    "flush-switch-close": {
-        "doc": "Flush and manifest switch in parallel, then close, with two crashes",
-        "init": lambda: with_actors(committed(base(), "a"), actor_flusher(),
-                                    actor_switcher(), actor_closer()),
-    },
+    "open-close": (init_single, [("writer", "closer")], False, 2, 0,
+                   "D1: Op1-Op7, Cl1-Cl8 and the root rule, two crashes"),
+    "close-reopen": (init_single, [("writer", "closer"), ("closer",)], True, 1, 0,
+                     "D1: open and close again the file the first close wrote"),
+    "legacy": (init_legacy, [("closer",)], False, 2, 1,
+               "D2: moving the v0.8 X and X.d in (Lg1-Lg4), then close"),
+    "ingest": (init_single, [("ingester",), ("closer",)], False, 2, 1,
+               "D3: ingest file before its WAL record (In2, In4), then close"),
+    "export": (init_single, [("writer", "exporter")], False, 1, 1,
+               "A11 with the D1 file: Ex1-Ex6 beside a commit"),
+    "wbfail": (init_single, [("writer",), ("writer", "closer")], False, 2, 1,
+               "A9: a failed fsync, a restart, later commits and close"),
+}
+
+# Rule switched off -> (scenario, invariant its counterexample breaks)
+RULE_CHECKS = {
+    "ready_before_move": ("open-close", "recovery_succeeds"),
+    "x_durable_first": ("open-close", "recovery_succeeds"),
+    "retire_durable_first": ("open-close", "recovery_succeeds"),
+    "sync_before_publish": ("open-close", "recovery_succeeds"),
+    "ingest_durable_first": ("ingest", "ingest_complete"),
+    "export_sync": ("export", "export_complete"),
+    "poison": ("wbfail", "acked_visible"),
 }
 
 
-def run(names=None, out=print):
-    """Explore the scenarios; return a list of result dicts."""
-    results = []
-    for name in names or list(SCENARIOS):
-        sc = SCENARIOS[name]
-        states, trace, msg = explore(sc, R6_RULES)
-        r = {"name": name, "states": states, "trace": trace, "msg": msg}
-        out("%-21s r6 rules: %s (%d states) - %s" % (
-            name, "no counterexample" if trace is None else "COUNTEREXAMPLE",
-            states, sc["doc"]))
-        if trace is not None:
-            out("    " + msg)
-            for line in trace:
-                out("      " + line)
-        if "off" in sc:
-            off = dict(R6_RULES, **sc["off"])
-            s2, t2, m2 = explore(sc, off)
-            r.update(off_states=s2, off_trace=t2, off_msg=m2)
-            out("%-21s without %s: %s (%d states)" % (
-                "", "+".join(sorted(sc["off"])), m2 or "no counterexample", s2))
-            for line in t2 or []:
-                out("      " + line)
-        results.append(r)
-    return results
+def new_proc(life):
+    return {"phase": "open", "life": life, "o": {}, "acts": {}, "vis": (),
+            "poison": False, "run_id": None}
+
+
+def initial_state(name):
+    return {"disk": normalize(SCENARIOS[name][0]()),
+            "proc": new_proc(0),
+            "ghost": {"acked": (), "export": None, "crash": 0, "w": 0}}
+
+
+# ---------------------------------------------------------------- open (root rule)
+
+def opener_step(st, rules):
+    """Next step of the open. Returns (label, has_fsync, fn(state, fail)),
+    None when open is done, or raises RecoveryError."""
+    disk, o = st["disk"], st["proc"]["o"]
+    P = PARENT
+
+    if o.get("need_psync"):
+        def fn(s, fail):
+            d_dsync(s["disk"], P)
+            s["proc"]["o"]["need_psync"] = None
+        return o["need_psync"], False, fn
+
+    if o.get("creating"):
+        return create_step(st, rules)
+
+    names = vdirs(disk)[P]
+
+    # The retire name is always garbage (section 3.3, Cl7).
+    if "retire" in names:
+        if "retire_durable_first" in rules and not o.get("rs"):
+            def fn(s, fail):
+                d_dsync(s["disk"], P)
+                s["proc"]["o"]["rs"] = True
+            return "Cl7", False, fn
+        inner = sorted(vdirs(disk)[names["retire"]])
+        if inner:
+            def fn(s, fail, n=inner[0]):
+                d_unlink(s["disk"], child(s["disk"], "retire"), n)
+            return "Cl7", False, fn
+
+        def fn(s, fail):
+            d_unlink(s["disk"], P, "retire")
+            s["proc"]["o"].update(rs=False, need_psync="Cl7")
+        return "Cl7", False, fn
+
+    x = read(disk, P, "X")
+    if "Xd" in names and isinstance(x, tuple) and x and x[0] == "X":
+        raise RecoveryError("AmbiguousLegacy")
+
+    # A work dir is always the root.
+    if "run" in names:
+        if "tmp" in names:
+            raise RecoveryError("AmbiguousRun", "work dir and preparing dir")
+        if not o.get("rec"):
+            rows, run_id, wal = recover_run(disk)
+
+            def fn(s, fail, rows=rows, run_id=run_id, wal=wal):
+                # Rc5-Rc6 (A6): what recovery read is durable from here on.
+                run = child(s["disk"], "run")
+                oid = _new_id(s["disk"], "f")
+                s["disk"]["files"][oid] = {"dur": wal, "vol": wal, "lost": False}
+                s["disk"]["dirs"][run]["wal"] = oid
+                s["disk"]["pend"] = [op for op in s["disk"]["pend"]
+                                     if not (op["k"] == "link" and op.get("d") == run and op["n"] == "wal")]
+                s["proc"]["o"]["rec"] = True
+                s["proc"]["vis"] = rows
+                s["proc"]["run_id"] = run_id
+            return "Rc", False, fn
+        if "X" in names:  # Op7: a close output written before Cl6
+            def fn(s, fail):
+                d_unlink(s["disk"], P, "X")
+                s["proc"]["o"]["need_psync"] = "Op7"
+            return "Op7", False, fn
+        return None
+
+    if "tmp" in names:
+        tmp = names["tmp"]
+        if tmp_complete(disk):
+            cur = read(disk, tmp, "CURRENT")
+            legacy = cur[3] is not None
+            inner = vdirs(disk)[tmp]
+            for outer, inside, ident in (("X", "base", cur[2]), ("Xd", "legacy", cur[3])):
+                if ident is None or inside in inner:
+                    continue
+                if outer not in names:
+                    raise RecoveryError("MissingBase", outer)
+                if read(disk, P, outer) != ident:
+                    raise RecoveryError("AmbiguousRun", f"{outer} differs from v1")
+
+                def fn(s, fail, outer=outer, inside=inside):
+                    d_rename(s["disk"], P, outer, child(s["disk"], "tmp"), inside)
+                return ("Lg3" if legacy else "Op4"), False, fn
+            lab5, lab6 = ("Lg4", "Lg4") if legacy else ("Op5", "Op6")
+            if not o.get("s5a"):
+                def fn(s, fail):
+                    d_dsync(s["disk"], child(s["disk"], "tmp"))
+                    s["proc"]["o"]["s5a"] = True
+                return lab5, False, fn
+            if not o.get("s5b"):
+                def fn(s, fail):
+                    d_dsync(s["disk"], P)
+                    s["proc"]["o"]["s5b"] = True
+                return lab5, False, fn
+
+            def fn(s, fail):
+                d_rename(s["disk"], P, "tmp", P, "run")
+                s["proc"]["o"].update(need_psync=lab6, s5a=False, s5b=False)
+            return lab6, False, fn
+        # Not complete: garbage while the base is still outside (Op1 clears it).
+        if "X" not in names:
+            raise RecoveryError("MissingBase", "incomplete preparing dir and no X")
+        inner = sorted(vdirs(disk)[tmp])
+        if inner:
+            def fn(s, fail, n=inner[0]):
+                d_unlink(s["disk"], child(s["disk"], "tmp"), n)
+            return "Op1", False, fn
+
+        def fn(s, fail):
+            d_unlink(s["disk"], P, "tmp")
+            s["proc"]["o"]["need_psync"] = "Op1"
+        return "Op1", False, fn
+
+    if "X" in names:
+        if not valid_db_file(x):
+            raise RecoveryError("Unreadable", f"X is {x!r}")
+        xd = read(disk, P, "Xd") if "Xd" in names else None
+        if "Xd" in names and not (isinstance(xd, tuple) and xd[0] == "L"):
+            raise RecoveryError("Unreadable", f"X.d is {xd!r}")
+        life = st["proc"]["life"]
+
+        def fn(s, fail, x=x, xd=xd, life=life):
+            s["proc"]["o"].update(creating=True, cs=0, legacy=xd is not None,
+                                  cur=("CUR", f"R{life}", x, xd))
+        return "", False, fn
+
+    raise RecoveryError("NoDatabase")
+
+
+def create_step(st, rules):
+    """Op1-Op3 (Lg1-Lg2): make the preparing dir complete."""
+    o = st["proc"]["o"]
+    cs = o["cs"]
+    lg = o["legacy"]
+    l1, l2, l3 = ("Lg1", "Lg1", "Lg2") if lg else ("Op1", "Op2", "Op3")
+    P = PARENT
+    strict = "ready_before_move" in rules
+
+    def nxt(s, step=1):
+        s["proc"]["o"]["cs"] = cs + step
+
+    def tmp(s):
+        return child(s["disk"], "tmp")
+
+    def fsync_or_stop(s, fail, name):
+        if not d_fsync(s["disk"], lookup(s["disk"], tmp(s), name), fail):
+            s["proc"]["phase"] = "stop"
+        nxt(s)
+
+    if cs == 0:
+        return l1, False, lambda s, f: (d_mkdir(s["disk"], P, "tmp"), nxt(s))
+    if cs == 1:
+        return l1, False, lambda s, f: (d_dsync(s["disk"], P), nxt(s))
+    if cs == 2:
+        return l2, False, lambda s, f: (d_create(s["disk"], tmp(s), "wal", ()), nxt(s))
+    if cs == 3:
+        return l2, True, lambda s, f: fsync_or_stop(s, f, "wal")
+    if cs == 4:
+        return l2, False, lambda s, f: (d_dsync(s["disk"], tmp(s)), nxt(s))
+    if cs == 5:
+        return l3, False, lambda s, f: (d_create(s["disk"], tmp(s), "cur.tmp", o["cur"]),
+                                        nxt(s, 1 if strict else 2))
+    if cs == 6:
+        return l3, True, lambda s, f: fsync_or_stop(s, f, "cur.tmp")
+    if cs == 7:
+        return l3, False, lambda s, f: (d_rename(s["disk"], tmp(s), "cur.tmp", tmp(s), "CURRENT"),
+                                        nxt(s, 1 if strict else 2))
+    if cs == 8:
+        return l3, False, lambda s, f: (d_dsync(s["disk"], tmp(s)), nxt(s))
+
+    def done(s, fail):
+        s["proc"]["o"]["creating"] = False
+    return "", False, done
+
+
+# ---------------------------------------------------------------- actors
+
+def ack(s, row):
+    s["ghost"]["acked"] = tuple(sorted(set(s["ghost"]["acked"]) | {row}))
+    s["proc"]["vis"] = tuple(sorted(set(s["proc"]["vis"]) | {row}))
+
+
+def actor_step(st, name, rules):
+    """Next step of one actor: (label, has_fsync, fn), or None when blocked or done."""
+    proc = st["proc"]
+    pc = proc["acts"][name]
+    if pc is None:
+        return None
+    P = PARENT
+    run = child(st["disk"], "run")
+
+    def go(s, to):
+        s["proc"]["acts"][name] = to
+
+    def wal(s):
+        return lookup(s["disk"], run, "wal")
+
+    def synced_or_poison(s, fail, oid):
+        ok = d_fsync(s["disk"], oid, fail)
+        if not ok and "poison" in rules:
+            s["proc"]["poison"] = True
+            go(s, None)
+        return ok or "poison" not in rules
+
+    if name == "writer":
+        row = f"r{proc['life']}"
+        if proc["poison"]:
+            return None
+        if pc == 0:
+            return "Tx2", False, lambda s, f: (d_append(s["disk"], wal(s), ("row", row)), go(s, 1))
+        if pc == 1:
+            def fn(s, fail):
+                if synced_or_poison(s, fail, wal(s)):
+                    ack(s, row)
+                    go(s, None)
+            return "Tx3", True, fn
+
+    if name == "ingester":
+        if proc["poison"]:
+            return None
+        if pc == 0:
+            return "In2", False, lambda s, f: (d_create(s["disk"], run, "f1", ("F", "f1")), go(s, 1))
+        if pc == 1:
+            def fn(s, fail):
+                if synced_or_poison(s, fail, lookup(s["disk"], run, "f1")):
+                    go(s, 2 if "ingest_durable_first" in rules else 3)
+            return "In2", True, fn
+        if pc == 2:
+            return "In2", False, lambda s, f: (d_dsync(s["disk"], run), go(s, 3))
+        if pc == 3:
+            return "In4", False, lambda s, f: (d_append(s["disk"], wal(s), ("ing", "f1")), go(s, 4))
+        if pc == 4:
+            def fn(s, fail):
+                if synced_or_poison(s, fail, wal(s)):
+                    ack(s, "i1")
+                    go(s, None)
+            return "In4", True, fn
+
+    if name == "exporter":
+        if pc == 0:
+            def fn(s, fail):
+                s["proc"]["o"]["pin"] = s["proc"]["vis"]
+                go(s, 1)
+            return "Ex1", False, fn
+        if pc == 1:
+            return "Ex2", False, lambda s, f: (d_create(s["disk"], P, "dtmp", ("X", "E", None, s["proc"]["o"]["pin"])),
+                                               go(s, 2 if "export_sync" in rules else 3))
+        if pc == 2:
+            def fn(s, fail):
+                go(s, 3 if d_fsync(s["disk"], lookup(s["disk"], P, "dtmp"), fail) else 5)
+            return "Ex3", True, fn
+        if pc == 3:
+            return "Ex4", False, lambda s, f: go(s, 4 if d_rename(s["disk"], P, "dtmp", P, "dest") else 5)
+        if pc == 4:
+            def fn(s, fail):
+                d_dsync(s["disk"], P)
+                s["ghost"]["export"] = s["proc"]["o"]["pin"]
+                go(s, 5)
+            return "Ex5", False, fn
+        if pc == 5:
+            return "Ex6", False, lambda s, f: go(s, None)
+
+    if name == "closer":
+        if pc == 0:
+            if any(p is not None for a, p in proc["acts"].items() if a != "closer"):
+                return None  # Cl1 waits for the other work
+
+            def fn(s, fail):
+                if s["proc"]["poison"]:
+                    s["proc"]["phase"] = "stop"
+                    go(s, None)
+                    return
+                s["proc"]["o"]["rows"] = s["proc"]["vis"]
+                go(s, 1)
+            return "Cl1", False, fn
+        if pc == 1:
+            return "Cl2", False, lambda s, f: (d_create(s["disk"], run, "close.tmp",
+                                                         ("X", "U", s["proc"]["run_id"], s["proc"]["o"]["rows"])),
+                                               go(s, 2 if "sync_before_publish" in rules else 3))
+        if pc == 2:
+            def fn(s, fail):
+                if d_fsync(s["disk"], lookup(s["disk"], run, "close.tmp"), fail):
+                    go(s, 3)
+                else:
+                    s["proc"]["phase"] = "stop"
+                    go(s, None)
+            return "Cl3", True, fn
+        if pc == 3:
+            return "Cl4", False, lambda s, f: (d_rename(s["disk"], run, "close.tmp", P, "X"),
+                                               go(s, 4 if "x_durable_first" in rules else 6))
+        if pc == 4:
+            return "Cl5", False, lambda s, f: (d_dsync(s["disk"], P), go(s, 5))
+        if pc == 5:
+            return "Cl5", False, lambda s, f: (d_dsync(s["disk"], run), go(s, 6))
+        if pc == 6:
+            return "Cl6", False, lambda s, f: (d_rename(s["disk"], P, "run", P, "retire"), go(s, 7))
+        if pc == 7:
+            return "Cl6", False, lambda s, f: (d_dsync(s["disk"], P), go(s, 8))
+        if pc == 8:
+            inner = sorted(vdirs(st["disk"])[child(st["disk"], "retire")])
+            if inner:
+                return "Cl7", False, lambda s, f, n=inner[0]: d_unlink(s["disk"], child(s["disk"], "retire"), n)
+            return "Cl7", False, lambda s, f: (d_unlink(s["disk"], P, "retire"), go(s, 9))
+        if pc == 9:
+            return "Cl7", False, lambda s, f: (d_dsync(s["disk"], P), go(s, 10))
+        if pc == 10:
+            def fn(s, fail):
+                go(s, None)
+                s["proc"]["phase"] = "closed"
+            return "Cl8", False, fn
+    raise AssertionError((name, pc))
+
+
+# ---------------------------------------------------------------- exploration
+
+def check_state(st):
+    g = st["ghost"]
+    e = inv_export_complete(g["export"], read(st["disk"], PARENT, "dest"))
+    if e:
+        return ("export_complete", e)
+    if st["proc"]["phase"] == "closed":
+        e = inv_close_leaves_x(vdirs(st["disk"])[PARENT], read(st["disk"], PARENT, "X"), g["acked"])
+        if e:
+            return ("close_leaves_x", e)
+    return None
+
+
+def successors(st, scenario, rules):
+    """Yields (label, new_state, violation or None)."""
+    _, lives, reopen, kp, wmax, _ = SCENARIOS[scenario]
+    proc, g = st["proc"], st["ghost"]
+    moves = []
+    if proc["phase"] == "open":
+        try:
+            step = opener_step(st, rules)
+        except RecoveryError as err:
+            v = inv_ingest_complete(err)
+            yield "open", None, (("ingest_complete", v) if v else
+                                 ("recovery_succeeds", inv_recovery_succeeds(err)))
+            return
+        if step is None:
+            v = inv_acked_visible(g["acked"], proc["vis"])
+            if v:
+                yield "open-done", None, ("acked_visible", v)
+                return
+
+            def fn(s, fail):
+                p = s["proc"]
+                acts = lives[p["life"]] if p["life"] < len(lives) else ()
+                p["phase"] = "run" if acts else "stop"
+                p["acts"] = {a: 0 for a in acts}
+                p["o"] = {}
+            moves.append(("open-done", False, fn))
+        else:
+            moves.append(step)
+    elif proc["phase"] == "run":
+        for name in sorted(proc["acts"]):
+            step = actor_step(st, name, rules)
+            if step is not None:
+                moves.append(step)
+        if not moves:
+            moves.append(("", False, lambda s, f: s["proc"].__setitem__("phase", "stop")))
+    elif proc["phase"] == "closed" and reopen and proc["life"] + 1 < len(lives):
+        moves.append(("reopen", False, lambda s, f: s.__setitem__("proc", new_proc(s["proc"]["life"] + 1))))
+
+    for label, has_fsync, fn in moves:
+        for fail in ([False, True] if has_fsync and g["w"] < wmax else [False]):
+            ns = copy.deepcopy(st)
+            fn(ns, fail)
+            if fail:
+                ns["ghost"]["w"] += 1
+            ns["disk"] = normalize(ns["disk"])
+            yield label + ("!W" if fail else ""), ns, check_state(ns)
+
+    if g["crash"] < kp:
+        crashes = [("K", st["disk"])] + power_loss(st["disk"])
+        for label, disk in crashes:
+            ns = copy.deepcopy(st)
+            ns["disk"] = normalize(copy.deepcopy(disk))
+            ns["proc"] = new_proc(proc["life"] + 1)
+            ns["ghost"]["crash"] += 1
+            yield label, ns, check_state(ns)
+
+
+def explore(scenario, rules=R7_RULES, reach=None, limit=3_000_000):
+    """Breadth-first search over every interleaving and fault.
+
+    Returns (number of states, counterexample or None); a counterexample is
+    (invariant, message, trace). reach, if given, collects (row, fault) pairs."""
+    start = initial_state(scenario)
+    k0 = freeze(start)
+    parent = {k0: None}
+    queue = deque([(start, k0)])
+    while queue:
+        st, key = queue.popleft()
+        came = parent[key][1].split("!")[0] if parent[key] else None
+        for label, ns, bad in successors(st, scenario, rules):
+            if reach is not None:
+                if label == "K" or label.startswith("P"):
+                    if came in ALL_STEPS:
+                        reach.add((came, label[0]))
+                elif label.endswith("!W"):
+                    reach.add((label[:-2], "W"))
+            if bad is not None:
+                return len(parent), (bad[0], bad[1], _trace(parent, key) + [label])
+            k = freeze(ns)
+            if k not in parent:
+                parent[k] = (key, label)
+                queue.append((ns, k))
+                if len(parent) > limit:
+                    raise RuntimeError(f"{scenario}: more than {limit} states")
+    return len(parent), None
+
+
+def _trace(parent, key):
+    out = []
+    while parent[key] is not None:
+        key, label = parent[key]
+        out.append(label)
+    return list(reversed(out))
+
+
+def shown(trace):
+    return [x for x in trace if x not in AUTO_LABELS]
+
+
+def replay(scenario, trace, rules=R7_RULES):
+    """Follows a fixed trace of row labels and faults, taking the model's own
+    bookkeeping steps (AUTO_LABELS) when they are the only move. Returns
+    (violation or None, last state). Raises ValueError when a label is not a
+    possible next step."""
+    st = initial_state(scenario)
+    i = 0
+    while True:
+        succ = list(successors(st, scenario, rules))
+        if i < len(trace):
+            match = [x for x in succ if x[0] == trace[i]]
+            if match:
+                label, ns, bad = match[0]
+                i += 1
+                if bad is not None:
+                    return bad, st
+                st = ns
+                continue
+        auto = [x for x in succ if x[0] in AUTO_LABELS or x[0] == "open"]
+        if len(auto) == 1:
+            label, ns, bad = auto[0]
+            if bad is not None:
+                return bad, st
+            st = ns
+            continue
+        if i == len(trace):
+            return None, st
+        raise ValueError(f"step {i}: {trace[i]!r} is not one of {[x[0] for x in succ]}")
 
 
 def main(argv):
-    results = run(argv[1:] or None)
-    ok = all(r["trace"] is None for r in results) and all(
-        r.get("off_trace") is not None and SCENARIOS[r["name"]]["expect"] in r["off_msg"]
-        for r in results if "off" in SCENARIOS[r["name"]])
-    return 0 if ok else 1
+    names = argv or list(SCENARIOS)
+    reach = set()
+    print("scenario | states under the r7 rules | result")
+    for name in names:
+        n, cex = explore(name, R7_RULES, reach)
+        print(f"{name} | {n} | {'no counterexample' if cex is None else cex}", flush=True)
+    print()
+    print("rule switched off | scenario | states | invariant broken | shortest trace")
+    for rule, (scen, inv) in RULE_CHECKS.items():
+        if scen not in names:
+            continue
+        n, cex = explore(scen, R7_RULES - {rule})
+        if cex is None:
+            print(f"{rule} | {scen} | {n} | NONE (expected {inv}) |", flush=True)
+        else:
+            print(f"{rule} | {scen} | {n} | {cex[0]}: {cex[1]} | {' > '.join(shown(cex[2]))}", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(sys.argv[1:]))
