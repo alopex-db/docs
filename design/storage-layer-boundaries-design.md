@@ -1,9 +1,9 @@
 # ストレージ層の境界設計 (Storage Layer Boundaries)
 
-> Status: **Draft r10 (設計提案)** / 2026-12-16
+> Status: **Draft r11 (設計提案)** / 2026-12-17
 > 対象: alopex-core / alopex-sql / alopex-embedded / alopex-server / alopex-py（Alopex DB v0.9.0）
 > 起点: [alopex#920](https://github.com/alopex-db/alopex/issues/920)（読み書き経路と用途別ストレージ配置の最適化）と[そのレビュー](https://github.com/alopex-db/alopex/issues/920#issuecomment-7719794003)
-> 改訂: r1〜r9 の経緯は §0 と §11 にまとめた。r10 は、単一ファイルの要件を読み直し、永続化の形を変えた。DB はどの時点でも `X.alopex` 1 つで、表もジャーナル（WAL）もその中のブロックに書く。r9 までの作業領域、close での書き出し、退役名、export は、要件が求めていないのでなくした（§0.2）。永続化の規則は F1〜F8 と O1〜O6 の 14 個で、同じ名前の規則を持つ TLA+ のモデルを alopex の `formal/` に置き、版を固定した TLC で検査した（§3.3、§5、§13.6）
+> 改訂: r1〜r10 の経緯は §0 と §11 にまとめた。r10 で、DB をどの時点でも `X.alopex` 1 つにし、表もジャーナル（WAL）もその中のブロックに書く形にした（§0.2）。r11 は、旧形式のデータを書き直さずにその場で使い続け、運転しながら新しい配置へ移す形に変えた（§0.3）。旧形式の単一ファイルにある表は、そのまま新しい `X.alopex` の表になる。永続化の規則は F1〜F8 と O1〜O9 の 17 個で、同じ名前の規則を持つ TLA+ のモデルを alopex の `formal/` に置き、版を固定した TLC で検査した（§3.3、§5、§13.6）
 > 関連: [alopex-db-design-spec.md §3.1 / §3.2](../concepts/alopex-db-design-spec.md),
 > [file-format-comparison.md「Alopex 単一最終ファイル方針」](../tech/file-format-comparison.md),
 > [単一 `.alopex` ファイルへの収束（v0.8.8）](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/docs/single-file-convergence.md),
@@ -19,7 +19,7 @@
 2. 旧版（v0.8.17 以前の公開版）で保存されたデータを読めること、そのデータを新しい配置へ置き換えられること。依頼者の要件は次のとおりである（2026-12-14、2026-12-16 の依頼者の言葉）。「旧バージョンで保存されている互換性を保つこと、そのレイアウトで読み込みはできること、新しいレイアウトにスムーズに置換できる事」「プロセスが生きている間の、一時ファイルやキャッシュを認めると言っています。プロセス終了後に単一ファイルである要件は変えていません」。
 3. v0.9 のクラスタ基盤（Multi-Raft の Range 配置 [alopex-db/alopex#440](https://github.com/alopex-db/alopex/issues/440)、分散 Changefeed [#441](https://github.com/alopex-db/alopex/issues/441)、ノード間の協調 [#187](https://github.com/alopex-db/alopex/issues/187)、分散の可視性と再試行 [#274](https://github.com/alopex-db/alopex/issues/274) / [#275](https://github.com/alopex-db/alopex/issues/275)）が、作り直しなしに載る土台とする。クラスタの実装そのものは本書の範囲外で、受け渡す境界だけを予約する（§6.4）。
 
-### 0.1 r1〜r9 の経緯
+### 0.1 r1〜r10 の経緯
 
 | 版 | 受けたレビュー | 件数 | 主な変更 |
 |---|---|---|---|
@@ -31,19 +31,44 @@
 | r7 | r6 の再レビュー | 20 | 手本の手順を採り、差分だけを独自に決める |
 | r8 | r7 の再レビュー | 18 | 手本の写し損ねを直し、差分の穴を塞ぐ |
 | r9 | r8 の再レビュー | 20 | 削除の権限を根のロックに入れ、WAL の末尾の判定を 1 つにする |
-| r10 | （r9 はレビューに出していない） | — | 単一ファイルの要件を読み直し、DB を常に `X.alopex` 1 つにする。規則を TLA+ で検査する（本版。§0.2、§11.6） |
+| r10 | （r9 はレビューに出していない） | — | 単一ファイルの要件を読み直し、DB を常に `X.alopex` 1 つにする。規則を TLA+ で検査する（§0.2、§11.6） |
+| r11 | （r10 はレビューに出していない） | — | 旧形式を書き直さずにその場で採り、運転しながら移す。旧版のバイナリと同時に動かない（本版。§0.3、§11.7） |
 
-各版で閉じた指摘の対応表は、この PR のコミット履歴の §11 にある。r9 の本文はコミット `3e26452` にある。
+各版で閉じた指摘の対応表は、この PR のコミット履歴の §11 にある。r9 の本文はコミット `3e26452`、r10 の本文はコミット `6ca8c3c` にある。
 
 ### 0.2 r10 で構造を変えた理由
 
 r1〜r9 の指摘のうち、Blocker と High の 3 分の 1 以上は、自分で作った「閉じるときに単一ファイルへまとめる」部分（作業領域、close での書き出し、退役名、根のロック、export、旧形式の取り込み）に集まった。往復のたびに規則が増え、指摘は減らなかった。原因は、要件を読み違えたまま構造を決めたことである。依頼者の要件は「プロセスが終わった後は単一ファイル。生きている間は一時ファイルやキャッシュを認める」で、r9 はこれを「運転中はディレクトリ形式の DB を正本にし、close で単一ファイルに書き出す」と組み立てた。この形では、異常終了の後に作業領域が残り、「プロセス終了後は単一ファイル」を満たさない。それを補うために、根の規則、退役名、`closed_run_id` の照合が要った。
 
-r10 は、同じ問題を解いた実装の形をそのまま採る。SQLite の LSM1 拡張は、1 つのデータファイルの中に固定長のブロックで木を置き、2 つのメタページにチェックポイントを交互に書く（§3.6.1）。本書はこの形を採り、表（lsm-tree の SST）とジャーナルの両方を `X.alopex` の中のブロックに置く。キャッシュは、メモリか、作った直後に名前を消した一時ファイルに置くので、プロセスがどう終わっても OS が回収する。この結果、ディスクの上の名前は、旧形式を取り込む 1 回の間を除き、常に `X.alopex` だけになる（§3.3）。
+r10 は、同じ問題を解いた実装の形をそのまま採る。SQLite の LSM1 拡張は、1 つのデータファイルの中に固定長のブロックで木を置き、2 つのメタページにチェックポイントを交互に書く（§3.6.1）。本書はこの形を採り、表とジャーナルの両方を `X.alopex` の中のブロックに置く。キャッシュは、メモリか、作った直後に名前を消した一時ファイルに置くので、プロセスがどう終わっても OS が回収する。この結果、ディスクの上の名前は、旧形式を取り込む 1 回の間を除き、常に `X.alopex` だけになる（§3.3）。
 
 独自に決めるのは、要件が手本と違う形を求める 3 か所だけである（§3.6.2）。D1 はジャーナルをファイルの中に置くこと（LSM1 はジャーナルを別のファイルに置き、異常終了の後に残る）。D2 は旧形式の取り込み。D3 は取り込みの確定点を commit 記録に置くこと（r9 から変えない）。
 
 r10 では、規則を設計の段階で検査する。永続化の規則 F1〜F8（§5）と開く手順の規則 O1〜O6（§3.3、§5.7）を、同じ名前で TLA+ のモデルに書き、alopex リポジトリの `formal/` に置いた。電源断で同期していない書き込みが残る・消える・途中で切れる、のすべての組み合わせを探索し、規則を 1 つずつ外すと反例が出ることも確かめた（§13.6）。r9 まで docs リポジトリに置いていた Python の状態モデル（`scripts/verification/`）は削除した。
+
+この節は r10 の時点の説明である。旧形式の扱い、差分の数、開く手順の規則は r11 で改めた（§0.3）。
+
+### 0.3 r11 で変えた理由
+
+r10 は、旧形式のデータを、最初に書き込み用に開いたときに 1 回で全部読み、新しい形式に書き直していた。依頼者から、巨大なデータのときを考えているか、参考プロジェクトの DuckDB と Polars が対象にする大きさを考えているかを問われた（2026-12-17）。考えていなかった。AlopexDB の対象は、Embedded で約 100 GB、Single-Node で約 1 TB、クラスタで数十 TB 以上で、どれも同じ `.alopex` の形式を使う（docs-internal の `concepts/core-concepts.md`）。r10 の形では、1 TB の DB の最初の書き込み用の open が、1 TB を読んで 1 TB を書くまで終わらず、その間 DB は使えず、空き容量も同じだけ要る。
+
+実運用で使われている実装は、形式を変えるときに古いデータを書き直さない。
+
+- DuckDB は、古い版の保存形式のファイルをその場で読む。形式の版を上げるときは、データのブロックを同期してから、ファイルの先頭のヘッダーだけを書き直す（S12）。
+- RocksDB は、新しい表の形式を新しく書く表にだけ使い、既存の表は表ごとの版を読んでそのまま読む。古い表は Compaction で書き直されていく（S13）。
+- SQLite は、ファイルの一部をその場で書き換えるとき、元の内容を巻き戻し用のジャーナルに先に書いて同期し、ジャーナルを消すことを確定点にする。途中で止まれば、次に開いたプロセスがジャーナルから元に戻す（S11）。
+- Polars は永続的な DB の形式を持たないので、この点で採るものはない。
+
+調べ直す中で、r10 の事実の誤りも 2 つ見つけた。1 つは、表を lsm-tree の SST としていたことである。alopex は lsm-tree に依存しておらず、表は alopex 自身の SSTable の形式である。v0.8.17 の単一ファイルは、その SSTable のバイト列を圧縮せずにセクションとして持つ（[`container.rs` L17–L21](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L17-L21)）。つまり旧形式の表は、ファイルの中の位置と長さを知れば、そのまま表として読める（#920 の `perf/920-read-opt` もこの読み方をしている。§3.6.1 S8）。もう 1 つは、r10 のロックが、同時に起動した v0.8.17 のプロセスを締め出さないことである。v0.8.17 は `X.alopex.lock` だけをロックし（[`lock.rs` L24](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/lock.rs#L24)）、`X.alopex` はロックしない。
+
+r11 は次のように変える（§3.3、§5.7）。
+
+- **旧形式の単一ファイルは、その場で新しい形式にする（O4）。** 表は動かさない。元のファイルの終わりの後ろにチェックポイントの枠と最初のチェックポイントを足し、先頭の 64 バイトのヘッダーを書き直す。その間は SQLite と同じ巻き戻し用のジャーナルで守る。書く量はメタデータだけで、表の数に比例し、データ量には比例しない。
+- **旧形式の表は、運転しながら移す。** 旧形式の表はそのまま新しい版の表として読み、Compaction が新しい配置の表に書き直していく（RocksDB と同じ。§5.7、§12）。
+- **旧版のバイナリと同時に動かない（O9、O8）。** 旧形式の名前が残っている間は、v0.8.17 と同じ `X.alopex.lock` もロックする。新しい形式になった後はこのファイルを消し、プロセスの終了後に残る名前を `X.alopex` だけにする。
+- コンテナを持たない旧形式（ディレクトリだけのもの）は、表が別々のファイルにあるので、1 回だけ `X.alopex` に写す（O6）。
+
+r11 でも、規則は TLA+ のモデル（FM-STORAGE-002）で検査した。モデルは r11 を書く途中で 4 つの穴を見つけ、それぞれを規則にした（§11.7）。
 
 ## 1. 現状 (As-Is) — 事実
 
@@ -66,7 +91,8 @@ r10 では、規則を設計の段階で検査する。永続化の規則 F1〜F
 
 - `SnapshotRegistry` と `SnapshotPin`（mini-lsm の Watermark を移植）。§6.2 で版の組と一緒に取得する形に包む。
 - [`CanonicalRowKey`](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/row_key_range.rs#L39): 行キーの物理形式 `0x01 | table_id (u32 BE) | handle (u64 BE)`。r2 では `table_id` の位置に物理 ID を置く（§8.1）。形式のバイト列は変えない。
-- 旧形式の単一ファイル（`AlopexFileWriter` / `AlopexFileReader`、セクション、footer）。r10 では旧形式の読み手としてだけ使い、取り込み（§5.7）と読み取り専用の open で読む。新しい形式は §5.1 のブロックの並びである。
+- 旧形式の単一ファイル（`AlopexFileWriter` / `AlopexFileReader`、セクション、footer）。r11 では旧形式の読み手としてだけ使い、旧形式を採るとき（§5.7）にセクションの一覧とメタデータを読む。表のセクションは、その場で新しい形式の表になる。新しい形式は §5.1 のブロックの並びである。
+- `TableLocation::Embedded` と `open_at`（[`sstable.rs` L840](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/sstable.rs#L840)、[L1117](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/sstable.rs#L1117)）。単一ファイルの中の表を、位置と長さで、その場で読む。§5.6 のリーダーはこの読み方を使う。
 
 ## 2. 設計原則
 
@@ -82,8 +108,8 @@ r10 では、規則を設計の段階で検査する。永続化の規則 F1〜F
 | **消すのは持ち主の同意の後** | ブロック、ジャーナル、旧版、差分は、「まだ要る」と表明する持ち主がすべて外れたときだけ再利用するか消す。ジャーナルのブロックは、Flush とチェックポイントの後にだけ再利用する（§3.4、F5） |
 | **許可は受け取った証拠で** | 次の処理を許可する層は、前提となる事実（耐久化、適用済みの位置、所有権、回収した境界）を、その事実を持つ層から証拠として受け取って照合する。現在の状態から推定しない（§3.4） |
 | **確定は 1 つの記録で** | 1 つの変更が確定する記録は 1 つだけで、部分的に書かれた記録は捨てるか完了させる。前提は記録より前に耐久化し、残りの作業は記録の後に冪等に行う（§3.5） |
-| **手本に従う** | ファイルの形、チェックポイント、ブロックの再利用は SQLite の LSM1 拡張、表と Compaction は fjall / lsm-tree、回復の Flush と取り込みは RocksDB の、実運用で使われている手順をそのまま採る。手本と違う手順は要件が求める差分だけにし、差分ごとに理由と保つ不変条件を書く（§3.6） |
-| **正本は常に 1 つ** | DB の正本は、運転中もプロセスの終了後も `X.alopex` だけである。キャッシュと一時ファイルは名前を持たない（§3.3 C1）。旧形式の取り込みの間だけ、確定点（rename）の前は旧形式、後は新しい `X.alopex` が正本になる |
+| **手本に従う** | ファイルの形、チェックポイント、ブロックの再利用は SQLite の LSM1 拡張、途中で止まった書き換えの巻き戻しは SQLite のジャーナル、形式を変えるときの古いデータの扱いは DuckDB と RocksDB、回復の Flush と取り込みは RocksDB の、実運用で使われている手順をそのまま採る。手本と違う手順は要件が求める差分だけにし、差分ごとに理由と保つ不変条件を書く（§3.6） |
+| **正本は常に 1 つ** | DB の正本は、運転中もプロセスの終了後も `X.alopex` だけである。キャッシュと一時ファイルは名前を持たない（§3.3 C1）。旧形式を採る間だけ、確定点（ジャーナルの削除、またはディレクトリの写しの rename）の前は旧形式、後は新しい形式の `X.alopex` が正本になる |
 | **設計の段階で検査する** | 並行と障害の下で成り立つべき規則は、実装の前に TLA+ のモデルに書き、規則を外すと反例が出ることまで確かめる（§13.6） |
 | **最適化はレイヤーの内側** | 用途別の配置やキャッシュは、そのデータを所有するレイヤーの内側で行い、外向きの契約は変えない |
 
@@ -142,32 +168,42 @@ changelog_gc_floor = これまでに回収を許可した changelog_floor の最
 
 ### 3.3 正本は常に 1 つ
 
-DB のパスを `X.alopex` とする。DB は、どの時点でも `X.alopex` という 1 つのファイルである。表もジャーナルもチェックポイントも、このファイルの中にある（§5.1）。
+DB のパスを `X.alopex` とする。新しい形式では、DB はどの時点でも `X.alopex` という 1 つのファイルである。表もジャーナルもチェックポイントも、このファイルの中にある（§5.1）。
 
 | DB の状態 | ディスクの上の名前 |
 |---|---|
 | 閉じている | `X.alopex` だけ |
 | 開いている（読み書き、読み取り専用） | `X.alopex` だけ。キャッシュと経路別の写しは、メモリか、作った直後に名前を消した一時ファイルにある（C1） |
 | プロセスが異常終了した後（強制終了、電源断を含む） | `X.alopex` だけ。次の open がファイルの中で回復する（F8） |
-| 旧形式を取り込んでいる間（最初の書き込み用の open で 1 回だけ） | 旧形式の名前（`X.alopex`、`X.alopex.d/`）と、作っている `X.alopex.new`（O4） |
-| 旧形式の取り込みの途中で異常終了した後 | 旧形式の名前と `X.alopex.new`、または新しい `X.alopex` と `X.alopex.d/`。次の書き込み用の open が片づける（O5） |
+| 旧形式を採っている間（最初の書き込み用の open で 1 回だけ） | 旧形式の名前（`X.alopex`、`X.alopex.d/`、`X.alopex.lock`）に加えて、単一ファイルをその場で採るときは巻き戻し用のジャーナル `X.alopex-journal`、ディレクトリだけの旧形式を写すときは作っている `X.alopex.new`（O4、O6） |
+| 旧形式を採る途中で異常終了した後 | 上の名前の一部。次の open がジャーナルから元に戻すか、残りを消す（O5、O7） |
+| 旧版（v0.8.8〜v0.8.17）が新しい形式の DB を開こうとして失敗した後 | `X.alopex` と、旧版が作った `X.alopex.lock` と空の `X.alopex.d/`。旧版は `X.alopex` に何も書かない。次の新しい版の書き込み用の open か close が消す（O5、O8、§5.7） |
 
-**C1（キャッシュと一時ファイル）。** 運転中に使う一時ファイル、経路別に再配置した写し、キャッシュは、メモリか、作った直後に名前を消したファイル（Linux の `O_TMPFILE`、それがない環境では作成直後の `unlink`）に置く。名前のないファイルは、プロセスがどう終わっても OS が回収する。これらは DB の内容の正本ではなく、なくなっても `X.alopex` から作り直せる。ディスクの上に名前を持つ一時的なものは、旧形式の取り込みの `X.alopex.new` だけである。
+**C1（キャッシュと一時ファイル）。** 運転中に使う一時ファイル、経路別に再配置した写し、キャッシュは、メモリか、作った直後に名前を消したファイル（Linux の `O_TMPFILE`、それがない環境では作成直後の `unlink`）に置く。名前のないファイルは、プロセスがどう終わっても OS が回収する。これらは DB の内容の正本ではなく、なくなっても `X.alopex` から作り直せる。ディスクの上に名前を持つ一時的なものは、旧形式を採る間の `X.alopex-journal` と `X.alopex.new` だけである。
 
-**開く手順の規則 O1〜O6。** 開く手順は、どのファイルをロックするか、旧形式をいつ置き換えるかだけを決める。ファイルの中の手順は F1〜F8 が決める（§5）。
+**開く手順の規則 O1〜O9。** 開く手順は、どのファイルをロックするか、旧形式をいつ・どう新しい形式にするかだけを決める。ファイルの中の手順は F1〜F8 が決める（§5）。
 
 | # | 規則 | 手本・差分 |
 |---|---|---|
 | O1 | ロックの対象は `X.alopex`。それがなければ旧形式の `X.alopex.d/` | LSM1 も DB のファイル自体をロックする（§3.6.1 S6） |
-| O2 | 書き込み用の open は排他のロック、読み取り専用の open は共有のロックを取る。取れなければ `Locked` を返す。ロックはファイルの記述に結びつく `flock` で、プロセスが終われば OS が外す | 同上 |
-| O3 | ロックを取った後、ロックしたファイルが今も `X.alopex`（なければ `X.alopex.d/`）の名前のファイルであることを確かめる（同じ inode か）。違えばロックを外して O1 からやり直す | 旧形式の取り込みの rename で名前の先が変わるため（D2） |
-| O4 | 旧形式の取り込みは、新しい形式のファイルを `X.alopex.new` に作り、そのファイルを排他でロックしてから、`X.alopex` へ rename する。ファイルと親ディレクトリを同期した rename が、取り込みの確定点である。旧形式のファイルは読むだけで変えない | 差分 D2 |
-| O5 | 確定点の後に `X.alopex.d/` を消す。前の取り込みの残り（`X.alopex.new`、新しい形式の `X.alopex` の隣の `X.alopex.d/`）は、次の書き込み用の open がロックの下で消す | 差分 D2 |
-| O6 | close は、MemTable を Flush し、`X.alopex` の中にチェックポイントを書いて同期し（F6）、ロックを外す | LSM1 の close（§3.6.1 S5） |
+| O2 | 書き込み用の open は排他のロック、読み取り専用の open は共有のロックを取る。取れなければ待たずに `Locked` を返す。ロックはファイルの記述に結びつく `flock` で、プロセスが終われば OS が外す | 同上 |
+| O3 | ロックを取るたびに、ロックしたファイルが今も O1 の名前のファイルであること（同じ inode か）を確かめる。違えばロックをすべて外し、今の名前のファイルをロックし直す | 旧形式を写す rename と旧版の close で、名前の先が変わるため（D2、D4） |
+| O4 | 旧形式の単一ファイル（v0.8.8〜v0.8.17 のコンテナ）は、その場で新しい形式にする。次の順に行う。(0) 巻き戻し用のジャーナル `X.alopex-journal` に、元の長さ L、元の 64 バイトのヘッダー、ファイルの inode を書く。(1) ジャーナルと親ディレクトリを同期する。(2) L をブロックの大きさに切り上げた位置から後ろに、チェックポイントの 2 つの枠と、旧形式の表をその場の位置で列挙した最初のチェックポイントを書く。稼働中のサイドカーがあれば、サイドカーにだけある表と、旧形式の WAL を再生した表もここに書く。(3) 先頭に新しいヘッダーを書く。(4) ファイルを同期する。(5) ジャーナルを消す。**ここで確定する。**(6) 親ディレクトリを同期し、旧形式のサイドカー `X.alopex.d/` と、残っている `X.alopex.new`、`X.alopex.tmp` を消す。(7) ロックを持ったまま `X.alopex.lock` の名前を消す | SQLite の巻き戻し用のジャーナル（S11）、DuckDB のヘッダーの書き直し（S12）。差分 D2 |
+| O5 | 新しい形式のファイルを書き込み用に開いたときは、まず親ディレクトリを同期し、それからロックの下で前の残り（`X.alopex.new`、`X.alopex.d/`、`X.alopex.lock`、`X.alopex.tmp`）を消す | 差分 D2 |
+| O6 | コンテナを持たない旧形式（`X.alopex.d/` だけ、または v0.8.7 以前の 0 バイトの印とディレクトリ）は、新しい形式のファイルを `X.alopex.new` に作り、そのファイルを排他でロックしてから `X.alopex` へ rename する。ファイルと親ディレクトリを同期した rename が確定点である。`X.alopex.d/` と `X.alopex.lock` は確定点の後に消す | 差分 D2 |
+| O7 | 開くときに `X.alopex-journal` があり、それが正しく読めて今の `X.alopex` の inode を記録していれば、書き込み用の open は、元のヘッダーを書き戻し、ファイルを元の長さ L に切り詰め、同期してから、ジャーナルを消す。読めないジャーナルと別の inode を記録したジャーナルは、巻き戻さずに消す。読み取り専用の open は、ジャーナルを通して旧形式として読み、何も書かない | SQLite の hot journal の巻き戻し（S11）。inode の照合は差分 D2 |
+| O8 | close は、MemTable を Flush し、`X.alopex` の中にチェックポイントを書いて同期する（F6）。そのとき `X.alopex.lock` が残っていて、ファイルが新しい形式で、稼働中のサイドカー（`lsm.wal` を持つ `X.alopex.d/`）がなければ、`X.alopex.lock` を待たずに排他でロックしてみる。取れたら、`lsm.wal` を持たない `X.alopex.d/` を消し、`X.alopex.lock` の名前を消す。最後にロックを外す | LSM1 の close（S5）。ロックファイルの扱いは差分 D4 |
+| O9 | `X.alopex.lock` があるか、`X.alopex.d/` があるか、ファイルが旧形式である間は、O2 のロックに加えて `X.alopex.lock` を開き（なければ作り）、同じ種類のロックを取ってから、O3 をもう一度行う | v0.8.17 が取るロック（[`lock.rs` L24](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/lock.rs#L24)）。差分 D4 |
 
-**見える振る舞い。** 書き込み用に開いている DB を別のプロセスが開くと、書き込みでも読み取りでも `Locked` になる。閉じた DB の読み取り専用の open どうしは共有できる。読み取り専用の open は、旧形式をその場で旧規則で読み、何も書かない（§5.7）。新しい形式の `X.alopex` を読み取り専用で開いたとき、前のプロセスが異常終了していれば、ジャーナルの再生をメモリの中だけで行い、ファイルには何も書かない（F8 の書き込みは書き込み用の open だけが行う）。
+**見える振る舞い。**
 
-**モデルで確かめること。** O1〜O6 は TLA+ のモデル `SingleFileOpen`（FM-STORAGE-002）にそのまま書き、2 つのプロセスが開く・ロックする・取り込む・閉じる・異常終了する、のすべての順序を探索した。書き手は常に 1 つ以下（`OneWriter`）、書き手は名前の先のファイルに書く（`WriterOnLiveFile`）、データはいつでも新しい形式の `X.alopex` か元の旧形式のどちらかで読める（`DataReachable`）、最後の書き手が close した後は `X.alopex` だけが残る（`SingleFileAtRest`）（§13.6）。
+- 書き込み用に開いている DB を別のプロセスが開くと、書き込みでも読み取りでも `Locked` になる。閉じた DB の読み取り専用の open どうしは共有できる。
+- 旧形式の DB を新しい版で初めて書き込み用に開くと、その open の中で新しい形式になる。表は動かさないので、かかる時間は表の数とサイドカー・WAL の大きさで決まり、DB の大きさにはよらない（§5.7、§13.4）。ディレクトリだけの旧形式は、1 回だけ全部を写す。
+- 新しい形式になった DB は、旧版（v0.8.8〜v0.8.17）では開けない。旧版はヘッダーの版を見て、新しい版の Alopex DB を使うように告げるエラーを返す（[`format/mod.rs` L165–L168](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/mod.rs#L165-L168)）。旧版へ戻す道は作らない（§17）。
+- 旧版が開いている DB を新しい版で開くと、`Locked` になる（O9）。
+- 読み取り専用の open は、旧形式をその場で読み、ファイルの中身を何も変えない。作る名前は、旧版も作る `X.alopex.lock` だけである（O9）。新しい形式の `X.alopex` を読み取り専用で開いたとき、前のプロセスが異常終了していれば、ジャーナルの再生をメモリの中だけで行う（F8 の書き込みは書き込み用の open だけが行う）。
+
+**モデルで確かめること。** O1〜O9 は TLA+ のモデル `SingleFileOpen`（FM-STORAGE-002）にそのまま書き、新しい版の 2 つのプロセスと旧版の 1 つのプロセスが、開く・ロックする・旧形式を採る・閉じる・異常終了する・電源断に遭う、のすべての順序を探索した。新しい版の書き手は常に 1 つ以下（`OneWriter`）、書き手は名前の先のファイルに書く（`WriterOnLiveFile`）、書き手のいるファイルを読み手が開かない（`NoReaderBesideWriter`）、旧版が動いている間は新しい版が読み書きしない（`OldAlone`）、データはいつでも、今開いても電源断の後に開いても読める（`DataReachable`）、応答した書き込みは巻き戻らない（`AckedSurvive`）、新しい版の書き手が正常に close した後は `X.alopex` だけが残る（`SingleFileAtRest`）（§13.6）。
 
 ### 3.4 削除と再利用の契約
 
@@ -179,7 +215,7 @@ r2 の Blocker は、どれも「何かを消す・再利用する判断を、�
 | MVCC の旧版・削除マーカー | 読み取りの pin、MVCC 版を保持する保持者（§3.2）、未 Flush の MemTable と導入待ちの取り込み（§5.4 条件 4） | L2 の `gc_safe_point`、L1 の版 |
 | 旧物理 ID のデータ | 旧世代を読む読み手と保持者（G2 の commit_ts と `gc_safe_point`） | L6 が判断し、L1 が回収する |
 | 論理差分ログ | Changefeed の checkpoint（§3.2） | L2 の `changelog_floor` |
-| 旧形式のファイル | 新しい形式の `X.alopex` がまだ確定していないこと（O4、O5） | 開く手順 |
+| 旧形式の名前（`X.alopex.d/`、`X.alopex.lock`）と巻き戻し用のジャーナル | 旧形式を採ることがまだ確定していないこと、旧版のバイナリがまだ開けること（O4〜O9） | 開く手順 |
 
 規則:
 
@@ -208,17 +244,18 @@ r2 の Blocker は、どれも「何かを消す・再利用する判断を、�
 | 論理 commit（行、スキーマ世代、索引、カタログ、ジョブ状態と再開点、論理差分、要求記録、保持者、`FileIngest` の参照） | ジャーナルのブロックに書いて同期した commit 記録 1 件（lsn、epoch、内容、チェックサム） | 回復は、チェックポイントの `flushed_lsn` + 1 から、epoch が一致し lsn が連続し、チェックサムが合う記録だけを再生し、最初に合わない記録で止まる | F1、F2、F8 |
 | 取り込んだブロックの版への導入 | 上の commit 記録（導入はその完了作業） | commit 記録の lsn が `max_ingest_lsn` より大きければ、回復が導入する。以下なら導入済み。commit 記録がなければ、ブロックはどの版にもないので空きになる | 差分 D3 |
 | 物理変更（Flush、Compaction、Reclaim）と回復の結果 | 古い方のスロットに書いて同期したチェックポイント | 書いている途中のスロットは、チェックサムが合わないので使われない。もう一方のスロットが前の状態を持つ | F6、F8 |
-| 旧形式の取り込み | `X.alopex.new` から `X.alopex` への rename と、親ディレクトリの同期 | 確定点の前なら旧形式がそのまま正本、後なら新しい `X.alopex` が正本（O4、O5） | 差分 D2 |
+| 旧形式の単一ファイルをその場で採る | ファイルを同期した後の、巻き戻し用のジャーナルの削除 | 削除の前に止まれば、次の書き込み用の open がジャーナルからヘッダーと長さを元に戻す（O7）。後なら新しい形式の `X.alopex` が正本で、残った旧形式の名前は次の open が消す（O5） | 差分 D2 |
+| ディレクトリだけの旧形式を写す | `X.alopex.new` から `X.alopex` への rename と、親ディレクトリの同期 | 確定点の前なら旧形式がそのまま正本、後なら新しい `X.alopex` が正本（O5、O6） | 差分 D2 |
 
 **1 つの commit が複数の場所に跨がる場合。** 取り込みを含む commit は、ブロック（L1）、commit 記録（L2）、版（L1）に跨がる。原子単位は commit 記録 1 件だけで、ブロックは commit 記録より**前**に書いて同期しておく前提、版への導入は commit 記録より**後**の完了作業である（§5.3）。
 
 ### 3.6 手本と差分
 
-永続化の手順は、自分で組み立てず、実運用で使われている手順をそのまま採る。ファイルの形とチェックポイントとブロックの再利用は SQLite の LSM1 拡張、表の形式と MemTable と Compaction は fjall / lsm-tree、回復の Flush は RocksDB に従う。手本と違う手順は要件が求める 3 か所だけで、それを差分 D1〜D3 として書く。
+永続化の手順は、自分で組み立てず、実運用で使われている手順をそのまま採る。ファイルの形とチェックポイントとブロックの再利用は SQLite の LSM1 拡張、途中で止まった書き換えの巻き戻しは SQLite のジャーナル、形式を変えるときの古いデータの扱いは DuckDB と RocksDB、回復の Flush は RocksDB に従う。表の形式、MemTable、Compaction は alopex の既存の実装（v0.8.17 の `crate::lsm`）をそのまま使う。手本と違う手順は要件が求める 4 か所だけで、それを差分 D1〜D4 として書く。
 
 #### 3.6.1 手本から採る手順と不変条件
 
-LSM1 は SQLite 3.50.0 の `ext/lsm1/`（[sqlite/sqlite `3f523613`](https://github.com/sqlite/sqlite/tree/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1)）を固定して読んだ。
+LSM1 は SQLite 3.50.0 の `ext/lsm1/`（[sqlite/sqlite `3f523613`](https://github.com/sqlite/sqlite/tree/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1)）を固定して読んだ。SQLite の pager は [sqlite/sqlite `b0bd9841`](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/pager.c)、DuckDB は [duckdb/duckdb `91843abe`](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp)、RocksDB の表の版は [facebook/rocksdb `85799958`](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/include/rocksdb/table.h) を固定して読んだ。
 
 | # | 採る手順と不変条件 | 手本（固定したコミットの該当行） | 本書の規則 |
 |---|---|---|---|
@@ -226,22 +263,26 @@ LSM1 は SQLite 3.50.0 の `ext/lsm1/`（[sqlite/sqlite `3f523613`](https://gith
 | S2 | **開くときは、読めるスロットのうち世代の大きい方を使う。** 大きい方が読めなければ、もう一方を使う | LSM1 [`lsm_ckpt.c` L809–L836](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_ckpt.c#L809-L836)（`lsmCheckpointRecover`） | F8 |
 | S3 | **ブロックの再利用は、同期済みのチェックポイントと読み手が使わなくなってから。** 再利用してよいのは、今の読み手と、回復で使われる同期済みのチェックポイントのどちらも参照しないブロックだけである | LSM1 [`lsm_shared.c` L795–L809](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_shared.c#L795-L809)（`lsmBlockAllocate` の `iInUse`） | F5 |
 | S4 | **ジャーナルは、チェックポイントの位置から、チェックサムの合う記録だけを再生する。** 合わない記録で止まる | LSM1 [`lsm_log.c` L974–L1071](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_log.c#L974-L1071)（`lsmLogRecover`。`logReaderCksum` が合わなければ `bEof`） | F8 |
-| S5 | **close は、木を Flush し、チェックポイントを書いてからジャーナルを片づける。** | LSM1 [`lsm_shared.c` L278–L310](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_shared.c#L278-L310)（`lsmFlushTreeToDisk` → `lsmCheckpointWrite` → `lsmFsCloseAndDeleteLog`） | O6 |
+| S5 | **close は、木を Flush し、チェックポイントを書いてからジャーナルを片づける。** | LSM1 [`lsm_shared.c` L278–L310](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_shared.c#L278-L310)（`lsmFlushTreeToDisk` → `lsmCheckpointWrite` → `lsmFsCloseAndDeleteLog`） | O8 |
 | S6 | **ロックは DB のファイル自体に取る。** | LSM1 [`lsm_unix.c` L316–L334](https://github.com/sqlite/sqlite/blob/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1/lsm_unix.c#L316-L334) | O1、O2 |
 | S7 | **回復の Flush。** 回復で再生した内容は、書き込みを受け付ける前に Flush して確定する | RocksDB [`include/rocksdb/options.h` L1601](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/include/rocksdb/options.h#L1601)（`avoid_flush_during_recovery = false` が既定）、[`db/db_impl/db_impl_open.cc` L1942–L1943](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/db/db_impl/db_impl_open.cc#L1942-L1943) | F8 |
-| S8 | **表、MemTable、Compaction、読み手の版。** 表の形式、MemTable の Flush、Compaction の選び方、読み手が不変の版を参照カウントで持つことは lsm-tree のまま使う。lsm-tree がファイルを開いて書く場所（`std::fs` の呼び出し）だけを、`X.alopex` のブロックへの読み書きに差し替える | lsm-tree 3.1.10 [`src/file.rs` L15](https://github.com/fjall-rs/lsm-tree/blob/9812163ae144213b6bb576a147fda066e7ab4ab1/src/file.rs#L15)（`read_exact` など、差し替える読み書きの入口）、ファイルシステムの抽象を求める lsm-tree の issue [#306](https://github.com/fjall-rs/lsm-tree/issues/306) | F4、F7 |
+| S8 | **表、MemTable、Compaction、読み手の版は alopex の既存の実装を使う。** 表の形式は v0.8.17 の SSTable のまま変えない。読み手は表を、ファイルの中の位置と長さで、その場で読む。変えるのは、書き手が表を `<id>.sst` という名前のファイルに書く代わりに、`X.alopex` の空きのブロックに書くことだけである | 手本ではなく alopex の既存の実装。v0.8.17 の読み手は表を名前で開く（[`sstable.rs` L952](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/sstable.rs#L952)）。単一ファイルの中の表をその場で読む読み手は `perf/920-read-opt` にある（[`sstable.rs` L840](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/sstable.rs#L840)、[L1117](https://github.com/alopex-db/alopex/blob/77cb4b6b66f521df5ba6b3a518bbf9b12bd4b721/crates/alopex-core/src/lsm/sstable.rs#L1117)） | F4、F7 |
 | S9 | **同期の失敗は致命。** 同期が失敗したら、それ以降の書き込みを拒否し、再オープンでだけ再開する | fjall [`src/db.rs` L349–L361](https://github.com/fjall-rs/fjall/blob/cfcdce3ef8425c1877e45e9b3ab88ed667132d92/src/db.rs#L349-L361) | F1、F6、§6.1 |
 | S10 | **取り込みのファイル。** ファイルの内容を耐久化してから、それを参照する記録を確定する | RocksDB [`db/external_sst_file_ingestion_job.cc` L487–L496](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/db/external_sst_file_ingestion_job.cc#L487-L496)、[`db/db_impl/db_impl.cc` L9328–L9336](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/db/db_impl/db_impl.cc#L9328-L9336) | §5.3 |
+| S11 | **途中で止まった書き換えは、巻き戻し用のジャーナルで元に戻す。** ファイルをその場で書き換える前に、元の内容をジャーナルに書いて同期する。ジャーナルの削除が確定点である。開くときにジャーナル（hot journal）が残っていれば、元の内容を書き戻し、ファイルを元の長さに切り詰めてから使う | SQLite [`pager.c` L5196–L5225](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/pager.c#L5196-L5225)（`hasHotJournal`）、[L2893](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/pager.c#L2893)（`pager_playback`）と [L2985](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/pager.c#L2985)（その中の `pager_truncate`）、[L2177](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/pager.c#L2177)（commit でのジャーナルの削除。`extraSync` を立てると削除の後に親ディレクトリを同期する） | O4、O7 |
+| S12 | **形式の版を上げるときは、データを同期してからヘッダーだけを書き直す。** 古い版の形式のファイルはその場で読み、データは書き直さない | DuckDB [`single_file_block_manager.cpp` L1460–L1461](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L1460-L1461)（ヘッダーを書く前に同期する）、[L1464–L1466](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L1464-L1466)（版 64 から 65 への更新で `RewriteMainHeader` を呼ぶ）、[L887–L895](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L887-L895)（ヘッダーをオフセット 0 に書いて同期する） | O4 |
+| S13 | **新しい表の形式は、新しく書く表にだけ使う。** 既存の表は、表ごとに持つ版のとおりに読む。古い表は Compaction が書き直していく | RocksDB [`table.h` L823–L824](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/include/rocksdb/table.h#L823-L824)（新しい形式は新しく書く表にだけ効き、既存の表の版は footer から読む）、[L813–L815](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/include/rocksdb/table.h#L813-L815)（古い版から上げるには全量の Compaction を走らせる） | §5.7、§12 |
 
 #### 3.6.2 差分
 
 | # | 差分 | なぜ必要か（要件） | 保つ手本の不変条件 | 本書の場所 |
 |---|---|---|---|---|
 | D1 | **ジャーナルをファイルの中に置く。** LSM1 はジャーナルを別のファイル（`-log`）に置き、close で消す。本書はジャーナルを `X.alopex` の中のブロックに置き、ブロックはチェックポイントが列挙する。記録には epoch を持たせる | LSM1 の形では、異常終了の後に `-log` のファイルが残る。依頼者の要件は「プロセス終了後に単一ファイル」で、異常終了も終了である。ブロックは再利用されるので、前の epoch の記録が lsn の続きに見えることがある。epoch はそれを区別する（`no_epoch` の反例。§13.6） | S1〜S4（ジャーナルのブロックも、表のブロックと同じ再利用の規則に従う） | F1〜F3、F8 |
-| D2 | **旧形式の取り込み。** 最初の書き込み用の open で、旧形式（v0.8 の単一ファイル、サイドカーの `X.alopex.d/`）を旧規則で読み、新しい形式の `X.alopex.new` に書いてから rename で置き換える | 旧版（v0.8.17 以前）で保存したデータを読めて、新しい配置へ置き換えられること | 旧形式のファイルは確定点まで変えない。確定点は 1 回の rename | O3〜O5、§5.7 |
+| D2 | **旧形式をその場で採る。** 旧形式の単一ファイルは、表を動かさず、後ろにチェックポイントを足してヘッダーを書き直す。巻き戻し用のジャーナルには、SQLite と違ってファイルの inode も書き、同じファイルだけを巻き戻す。コンテナを持たない旧形式は `X.alopex.new` に写して rename する | 旧版（v0.8.17 以前）で保存したデータを読めて、新しい配置へ滑らかに置き換えられること。対象の大きさ（約 1 TB）で、open がデータ量に比例しないこと（§0.3）。inode を照合するのは、ジャーナルが残っている間に旧版が `X.alopex` を別のファイルに置き換えうるためである（旧版は close で一時ファイルを `X.alopex` へ rename する。[`container.rs` L290–L296](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L290-L296)）。照合しないと、置き換わったファイルのヘッダーを壊す（`no_journal_ident` の反例。§13.6） | S11（確定点はジャーナルの削除。巻き戻しはヘッダーと長さを元に戻してから使う）、S12（データを同期してからヘッダーを書く）。確定点の前は、元の長さの中の旧形式のバイト列をヘッダー以外変えない | O4〜O7、§5.7 |
 | D3 | **取り込みの確定点を commit 記録に置く。** RocksDB は版の反映を取り込みの確定点にするが、本書はジャーナルの commit 記録を確定点にし、版への導入をその後の完了作業にする | 取り込みを、行・索引・カタログ・論理差分と同じ 1 つのトランザクションで確定する（§3.1） | S10（ブロックの内容を、参照する記録より前に耐久化する）。導入は commit の順に、`max_ingest_lsn` で冪等に行う | §5.3 |
+| D4 | **旧版のバイナリと同時に動かない。** 旧形式の名前が残っている間は、v0.8.17 と同じ `X.alopex.lock` もロックする。新しい形式になり稼働中のサイドカーがなければ、このファイルを消す | v0.8.17 は `X.alopex.lock` だけをロックし、`X.alopex` をロックしない。v0.8.17 はロックファイルを消さない（[`lock.rs` L163–L164](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/lock.rs#L163-L164)）が、残すと「プロセス終了後に単一ファイル」を満たさない。消してよい理由は §5.7 | 旧版が読める名前がある間は、旧版のロックを必ず取る（`no_legacy_lock` の反例）。新しい版どうしは `X.alopex` のロックで締め出し合い、ロックファイルに頼らない | O8、O9、§5.7 |
 
-D1 と D3 はファイルの中の手順で、F1〜F8 のモデル（FM-STORAGE-001）が D1 を扱う。D3 はまだモデルにない（§13.6 の「モデルにないもの」）。D2 の名前の扱いは O1〜O6 のモデル（FM-STORAGE-002）が扱う。
+D1 と D3 はファイルの中の手順で、F1〜F8 のモデル（FM-STORAGE-001）が D1 を扱う。D3 はまだモデルにない（§13.6 の「モデルにないもの」）。D2 と D4 は O1〜O9 のモデル（FM-STORAGE-002）が扱う。D2 で足した領域の中身（最初のチェックポイント）は、同期した後は FM-STORAGE-001 のファイルとして扱う。
 
 ## 4. レイヤーと責務
 
@@ -252,12 +293,12 @@ L5 派生インデックス   二次インデックス / FTS / HNSW とその共
 L4 行コーデック       (表, スキーマ世代, 主キー) ↔ 行ハンドル ↔ 物理キー / アクセス計画
 L3 スキーマ世代       表ごとの世代 / 物理 ID の割り当て / SchemaSnapshot / 依存の登録
 L2 MVCC              commit パイプライン（唯一の論理確定点）/ ReadView / 保持の契約 / 外部時刻
-L1 ファイルと版      チェックポイント（物理変更の確定点）/ ジャーナル / 取り込みの導入 / ブロックの再利用 / 回復 / 開く手順とロック / ブロックファイルと耐久化
+L1 ファイルと版      チェックポイント（物理変更の確定点）/ ジャーナル / 取り込みの導入 / ブロックの再利用 / 回復 / 開く手順とロック / 旧形式を採ること / ブロックファイルと耐久化
 ```
 
 | レイヤー | 所有する責務 | そのレイヤーだけが保証する不変条件 | 上位へ渡すもの | 主なモジュール（現行） |
 |---|---|---|---|---|
-| L1 | `X.alopex` のブロックの割り当て・耐久化・再利用、チェックポイント、ジャーナル、回復、ロック、旧形式の取り込み、開いている表 | 有効なブロックはメモリの版と同期済みのチェックポイントだけが決める。物理変更は論理内容を変えない。版にある表が読めなければ open は失敗する。プロセスの終了後に残る名前は `X.alopex` だけ | 不変の `Version`、`SuperVersion` | `alopex-core/src/lsm/`、`compaction/`、`storage/` |
+| L1 | `X.alopex` のブロックの割り当て・耐久化・再利用、チェックポイント、ジャーナル、回復、ロック、旧形式を採ること、開いている表 | 有効なブロックはメモリの版と同期済みのチェックポイントだけが決める。物理変更は論理内容を変えない。版にある表が読めなければ open は失敗する。プロセスの終了後に残る名前は `X.alopex` だけ | 不変の `Version`、`SuperVersion` | `alopex-core/src/lsm/`、`compaction/`、`storage/` |
 | L2 | `commit_ts` と `commit_lsn` の採番、可視性の公開、競合検出、保持の下限、論理差分ログ、要求記録 | 論理変更は commit 記録の同期で確定し、適用の後に `visible_ts` を進めて一度に見える。保持者の表明が外れていない版と差分は回収されない | `ReadView`、`gc_safe_point`、論理差分ログ | `alopex-core/src/lsm/snapshot.rs`、`txn/`、`kv/` |
 | L3 | 表・インデックス・行配置の定義と、表ごとの世代、物理 ID | 定義は読み取り点で解決する。古い世代で書いた変更は commit できない | `SchemaSnapshot` | `alopex-sql/src/catalog/`、`alopex-embedded/src/catalog*.rs` |
 | L4 | 行ハンドルと物理キー・外部 ID の対応、主キー条件のアクセス計画 | 同じ行は、同じ世代ならどの公開面から書いても同じ物理キーになる | `RowCodec`、`KeyAccessPlan` | `CanonicalRowKey`、`alopex-sql/src/storage/key.rs` |
@@ -274,24 +315,41 @@ L1 ファイルと版      チェックポイント（物理変更の確定点�
 
 | 位置 | 中身 | 書き換え |
 |---|---|---|
-| ヘッダー | 形式の識別子と版、`db_uuid`、ブロックの大きさ | 作った後は変えない |
-| チェックポイントのスロット 0 と 1 | チェックポイント（下）とチェックサム | 交互に書く（F6） |
-| データブロック | 表（lsm-tree の SST の内容）、ジャーナル、または空き | 空きのブロックにだけ書く。使っているブロックは書き換えない（F5） |
+| ヘッダー（ブロック 0 の先頭 64 バイト） | 旧形式と同じ 64 バイトの配置と識別子。版は 0.3.0。旧形式で 0 だった予約領域（40〜63 バイト目）に、ブロックの大きさと、チェックポイントの枠の位置を置く | 作った後は変えない。旧形式を採るときだけ、データを同期した後に 1 回書き直す（O4） |
+| チェックポイントの枠 0 と 1 | チェックポイント（下）とチェックサム。新しく作ったファイルではブロック 1 と 2、旧形式を採ったファイルでは元の長さの後ろ | 交互に書く（F6） |
+| データブロック | 表（alopex の SSTable のバイト列）、ジャーナル、または空き | 空きのブロックにだけ書く。使っているブロックは書き換えない（F5） |
+| 旧形式の領域（旧形式を採ったファイルだけ） | v0.8.8〜v0.8.17 のコンテナのバイト列。その中の SSTable セクションを表としてその場で読む | 書き換えない。どの表も触れなくなったブロックから空きになる |
+
+ヘッダーの配置と識別子を変えないのは、旧版（v0.8.8〜v0.8.17）が新しい形式のファイルを開こうとしたとき、ヘッダーの版の検査で止まり、ファイルを壊さずにエラーを返すためである。旧版はヘッダーを最初に読み、版が自分の上限（0.2.0）より新しければ、ほかを読まずに失敗する（[`format/mod.rs` L147–L151](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/mod.rs#L147-L151)、[L165–L168](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/mod.rs#L165-L168)、[`reader.rs` L140](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/reader.rs#L140)）。旧形式のヘッダーにはチェックサムがないので、新しい形式でもヘッダーは 64 バイトの書き込み 1 回で書き、正しさはチェックポイントのチェックサムで確かめる。
 
 ```rust
 /// チェックポイント。版の全量で、これだけで物理状態を復元できる
 pub struct Checkpoint {
+    pub db_uuid: [u8; 16],       // DB の識別子。作ったとき、または旧形式を採ったときに決める
     pub generation: u64,         // 書くたびに 1 増える。大きい方が新しい（S2）
-    pub tables: Vec<TableMeta>,  // 表ごとのブロック、レベル、キー範囲、CRC
+    pub tables: Vec<TableMeta>,  // 表ごとの位置、レベル、キー範囲、CRC、形式の版
     pub journal: Vec<BlockId>,   // ジャーナルのブロック（書く順）
     pub flushed_lsn: u64,        // これ以下の commit は表にある
     pub epoch: u64,              // 今のジャーナルの記録が持つ epoch
     pub max_ingest_lsn: u64,     // これ以下の取り込みは版に入っている（§5.3）
     pub block_count: u64,        // ファイルのブロック数（これより後は空き）
 }
+
+pub struct TableMeta {
+    pub id: TableId,
+    pub extent: Extent,          // 表のバイト列の位置。旧形式の表はブロックの境界に揃わない
+    pub level: u32,
+    pub key_range: (Key, Key),
+    pub crc: u32,
+    pub format: TableFormat,     // 表ごとの形式の版。読み手はこれに従って読む（S13）
+}
+
+pub struct Extent { pub offset: u64, pub len: u64 }
 ```
 
-読み手は、不変の版（メモリの `Version`）を参照カウント付きで持つ（lsm-tree のまま。S8）。メモリの版は、同期済みのチェックポイントに、その後の Flush、Compaction、ジャーナルのブロックの予約、取り込みを加えたものである。
+ブロックが使われているかは、どれかの表の `extent`、ジャーナル、チェックポイントの枠がそのブロックに少しでもかかるかで決める。ブロック 0 はヘッダーがあるので空きにならない。
+
+読み手は、不変の版（メモリの `Version`）を参照カウント付きで持つ（alopex の既存の実装のまま。S8）。メモリの版は、同期済みのチェックポイントに、その後の Flush、Compaction、ジャーナルのブロックの予約、取り込みを加えたものである。
 
 ### 5.2 永続化の規則 F1〜F8
 
@@ -365,7 +423,7 @@ Compaction は、キー `k` の版のうち、`gc_safe_point`（§3.2）以下�
 
 - commit パイプラインは直列で、`commit_ts` と `commit_lsn` は同じ区間で採番されるので、どちらも同じ順に増える。MemTable への適用も commit 順で、MemTable の切り替えは commit の間でしか起きない。したがって、古い MemTable ほど小さい時刻の版だけを持つ。
 - immutable MemTable の Flush は作られた順にだけ版へ導入する（FIFO。§5.4 手順 2 で検証）。削除マーカー `t` が表にあるなら、それを含んでいた MemTable と、それより古いすべての MemTable はすでに導入済みである。`t` より新しい MemTable には `t` より大きい時刻の版しかない。
-- 取り込んだ表は commit 時に `global_ts` を受け取り、その commit は導入まで次の commit を通さない。取り込んだ表は削除マーカーと範囲削除を含まない（§5.3 手順 3 で拒否する）ので、古い版を残したまま削除マーカーだけが先に表へ入る経路は Flush だけで、それは FIFO で順序づけられる。ジャーナルの再生は回復の中で、保守ワーカーの開始より前に終わる（F8）。旧形式の取り込みで作る版は最初の版である（§5.7）。
+- 取り込んだ表は commit 時に `global_ts` を受け取り、その commit は導入まで次の commit を通さない。取り込んだ表は削除マーカーと範囲削除を含まない（§5.3 手順 3 で拒否する）ので、古い版を残したまま削除マーカーだけが先に表へ入る経路は Flush だけで、それは FIFO で順序づけられる。ジャーナルの再生は回復の中で、保守ワーカーの開始より前に終わる（F8）。旧形式を採って作る版は最初の版である（§5.7）。
 - 移行のバックフィルや再送された要求も通常の commit なので、新しい時刻を受け取る。過去の時刻で版を書く経路はない。
 
 既存の方式設計 [alopex-db-design-spec.md §3.1.2](../concepts/alopex-db-design-spec.md) にある「最下層では削除マーカーを即時除去する」は、この 4 条件を満たすときだけに改める（§16）。
@@ -387,36 +445,49 @@ impl TableCache {
 
 open 時は各表のメタデータと CRC を確認したら閉じ、全リーダーを保持しない。リーダーは `X.alopex` の 1 つの記述子を共有し、表のブロックを位置指定で読む（`pread`）。上限に達して開けない場合は、使われていないリーダーを閉じて再試行し、それでも開けなければエラーを返す。
 
-### 5.7 旧形式（差分 D2）
+### 5.7 旧形式（差分 D2、D4）
 
-v0.8.17 以前の公開版が書いたデータは、旧形式の名前（`X.alopex`、`X.alopex.d/`）にある。読み取り専用の open は、旧形式をその場で旧規則で読み、何も書かない。最初の書き込み用の open は、旧形式を 1 回だけ新しい形式に置き換える（O4、O5）。
+v0.8.17 以前の公開版が書いたデータは、旧形式の名前（`X.alopex`、`X.alopex.d/`、`X.alopex.lock`）にある。読み取り専用の open は、旧形式をその場で旧規則で読み、ファイルの中身を何も書かない。最初の書き込み用の open は、旧形式を新しい形式にする。表の中身は書き直さない。
 
-| 旧形式 | 集合を表すもの | 配置を表すもの | 退役を表すもの |
+| 旧形式 | 集合を表すもの | 配置を表すもの | 新しい形式にする方法 |
 |---|---|---|---|
-| 単一ファイル単体（v0.8.8 以降） | 単一ファイルの SSTable セクション | `LsmManifest` の `table_levels` | なし |
-| 稼働中のサイドカー（v0.8.x） | `sst/*.sst` の列挙 | 単一ファイルの `table_levels`、なければ L0 | `compaction.obsolete`（ALXOBS01）に記録されたファイル |
-| サイドカーと単一ファイルの両方 | 旧規則で選んだ方だけ。`X.alopex.d/lsm.wal` があればサイドカー、なければ単一ファイル。選ばなかった方の行は読まない | 同上 | 同上 |
+| 単一ファイル単体（v0.8.8〜v0.8.17） | 単一ファイルの SSTable セクション（中身は `<id>.sst` のバイト列そのもの。[`container.rs` L17–L21](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L17-L21)） | `LsmManifest` の `table_levels` | その場で採る（O4） |
+| 稼働中のサイドカーと単一ファイル | 旧規則で選んだ方。`X.alopex.d/lsm.wal` があればサイドカー（[`lsm/mod.rs` L822](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/mod.rs#L822)）、なければ単一ファイル | 単一ファイルの `table_levels`、なければ L0。退役は `compaction.obsolete`（ALXOBS01） | その場で採る（O4）。サイドカーにだけある表と WAL を再生した表は、後ろに足す |
+| サイドカーだけ（単一ファイルがない、または v0.8.7 以前の 0 バイトの印） | `sst/*.sst` の列挙 | 同上 | 写して rename する（O6） |
 
-取り込みの手順（書き込み用の open。O1〜O5）:
+**その場で採る手順（O4）。** 書き込み用の open が、O1〜O3、O9 でロックを取った後に行う。
 
-1. ロックの対象（`X.alopex` があればそれ、なければ `X.alopex.d/`）を排他でロックし、名前の先が変わっていないことを確かめる（O1〜O3）。
-2. 旧規則で、選んだ方の集合を読む。選んだのがサイドカーなら、旧形式の WAL の checkpoint より後の記録も、旧版と同じ読み方で読む（旧版は checkpoint を越える記録を再生する。[alopex `lsm/mod.rs` L674–L706](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/mod.rs#L674-L706)）。
-3. 読んだ行を新しい形式の `X.alopex.new` に表として書き、最初のチェックポイント（`epoch` = 1、`flushed_lsn` は取り込んだ最後の位置）を書いて、ファイルを同期する。
-4. `X.alopex.new` を排他でロックしてから、`X.alopex` へ rename し、親ディレクトリを同期する。**ここで確定する**（O4）。旧形式の単一ファイルがあれば、この rename がそれを置き換える。
-5. `X.alopex.d/` を消し、親ディレクトリを同期する（O5）。古いファイルのロックを外し、新しい `X.alopex` のロックだけを持って運転を始める。
+1. 旧規則で、選んだ方の集合を読む。選んだのがサイドカーなら、旧形式の WAL の checkpoint より後の記録も、旧版と同じ読み方で読む（旧版は checkpoint を越える記録を再生する。[`lsm/mod.rs` L674–L706](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/mod.rs#L674-L706)）。
+2. 巻き戻し用のジャーナル `X.alopex-journal` に、元の長さ L、元のヘッダー 64 バイト、`X.alopex` の inode とチェックサムを書き、ジャーナルと親ディレクトリを同期する（S11）。
+3. L をブロックの大きさに切り上げた位置から後ろに、チェックポイントの 2 つの枠と、最初のチェックポイントを書く。最初のチェックポイントは、単一ファイルの表をその場の `extent` で列挙する。サイドカーを選んだときは、サイドカーにだけある表と、WAL を再生して Flush した表をここに書き、列挙に加える。`epoch` = 1、`flushed_lsn` は採った最後の位置とする。
+4. 先頭に新しいヘッダーを書き、ファイルを同期する（S12。データを同期してからヘッダーを書く）。
+5. ジャーナルを消す。**ここで確定する。**
+6. 親ディレクトリを同期し、`X.alopex.d/` と、残っている `X.alopex.new`、`X.alopex.tmp` を消す。最後に、ロックを持ったまま `X.alopex.lock` の名前を消す（D4）。
 
-- 旧形式のファイルは、手順 1〜4 で変えない。手順 4 の前に止まれば、旧形式がそのまま正本で、残った `X.alopex.new` は次の書き込み用の open が消す（O5）。手順 4 の後に止まれば、新しい `X.alopex` が正本で、残った `X.alopex.d/` は次の書き込み用の open が消す（O5）。
-- 手順 4 で `X.alopex.new` を先にロックするのは、rename の直後に別のプロセスが新しい `X.alopex` を開いて書き始めないためである。ロックせずに rename すると書き手が 2 つになる（`no_lock_new` の反例。§13.6）。O3 の確かめ直しがないと、rename の前に古いファイルをロックして待っていたプロセスが、名前の外れたファイルに書く（`no_recheck` の反例）。`X.alopex.d/` を確定点の前に消すと、データを読めない時点ができる（`drop_legacy_early` の反例）。
+- 元の長さ L の中のバイト列は、ヘッダー以外変えない。手順 5 の前に止まれば、次の書き込み用の open がジャーナルからヘッダーを書き戻し、ファイルを L に切り詰める（O7）。切り詰めないと、旧版は footer をファイルの末尾から読む（[`reader.rs` L141](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/reader.rs#L141)）ので、後ろに足した領域を footer と読んで失敗する（[`footer.rs` L124–L126](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/footer.rs#L124-L126)。`no_truncate` の反例。§13.6）。
+- 手順 5 の後に止まれば、新しい形式の `X.alopex` が正本で、残った旧形式の名前は次の書き込み用の open が消す（O5）。消す前に親ディレクトリを同期するのは、ジャーナルの削除が電源断で戻り、戻ったジャーナルで巻き戻す前に旧形式の名前を消してしまわないためである（`no_open_dir_sync`、`no_dir_sync` の反例）。
+- ジャーナルを書かずに、または同期せずにヘッダーを書き直すと、途中で止まったファイルが旧形式でも新しい形式でも読めなくなる（`no_journal`、`no_journal_sync` の反例）。ヘッダーの前にファイルを同期しないと、新しいヘッダーが指すチェックポイントがない（`no_sync_before_commit` の反例）。確定点の前に旧形式の名前を消すと、データを読めない時点ができる（`drop_legacy_early_adopt` の反例）。
+- ジャーナルに inode を書き、同じ inode のファイルだけを巻き戻すのは、ジャーナルが残っている間に旧版が `X.alopex` を別のファイルに置き換えうるためである。旧版は close で一時ファイル `X.alopex.tmp` を作って同期し、`X.alopex` へ rename する（[`container.rs` L290–L296](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L290-L296)）。置き換わったファイルに古いヘッダーを書き戻し、元の長さに切り詰めると、そのファイルを壊す（`no_journal_ident` の反例）。
+
+**費用。** その場で採る手順は、表のバイト列を読まず、動かさない。書くのはジャーナル、チェックポイントの 2 つの枠と、表の一覧の大きさのチェックポイント、64 バイトのヘッダーである。時間は表の数（メタデータの大きさ）と、サイドカーにだけある表・WAL の大きさで決まり、DB の大きさ（約 1 TB まで）にはよらない（§0.3、§13.4）。
+
+**運転しながら移す。** 採った後、旧形式の表は、表ごとの形式の版（`TableMeta.format`）のとおりにその場で読む。新しい形式は新しく書く表にだけ使い、旧形式の表は通常の Compaction が入力として読み、出力を新しい形式で書くことで少しずつ置き換わる（S13）。利用者が全量の Compaction を走らせれば、一度に置き換えられる。旧形式の領域のブロックは、どの表もかからなくなったものから空きになる（§5.1）。表の配置を用途別に変えること（§12）も、この Compaction の出力として行う。
+
+**写して rename する手順（O6）。** コンテナを持たない旧形式は、その場で採るファイルがないので、新しい形式のファイルを `X.alopex.new` に作る。サイドカーの表と WAL を再生した表を書き、最初のチェックポイントを書いてファイルを同期する。`X.alopex.new` を排他でロックしてから `X.alopex` へ rename し、親ディレクトリを同期する。**ここで確定する。** その後、`X.alopex.d/` と `X.alopex.lock` を消す。費用はサイドカーの大きさに比例し、v0.8.17 の close が単一ファイルを作るときと同じである（[`container.rs` L290–L296](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L290-L296)）。`X.alopex.new` を先にロックしないと、rename の直後に別のプロセスが新しい `X.alopex` を開いて書き始め、書き手が 2 つになる（`no_lock_new` の反例）。確定点の前に `X.alopex.d/` を消すと、データを読めない時点ができる（`drop_legacy_early` の反例）。
+
+**旧版のバイナリとの関係（D4）。** v0.8.17 は `X.alopex.lock` だけを `flock` でロックし、`X.alopex` をロックしない（[`lock.rs` L24](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/lock.rs#L24)）。そこで、旧形式の名前が残っている間は、新しい版も `X.alopex.lock` を同じ種類でロックする（O9）。これがないと、旧版が動いている DB を新しい版が採ってしまう（`no_legacy_lock` の反例）。
+
+`X.alopex.lock` を消してよいのは、新しい形式になり、稼働中のサイドカーがないときだけである。その後に旧版が `X.alopex.lock` を作り直してロックしても、新しい版は `X.alopex` のロックで締め出し合うので、旧版のロックとは関係しない。旧版の open は、ロックを取った後、まず単一ファイルからの復元を試みる（[`lsm/mod.rs` L632–L639](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/mod.rs#L632-L639)）。稼働中のサイドカーがなければ `X.alopex.d/` を作り（[L854](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/mod.rs#L854)）、単一ファイルを開いてヘッダーの版を検査し（[`container.rs` L422](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L422)、[`reader.rs` L140](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/storage/format/reader.rs#L140)）、新しい版のファイルなので失敗する。旧版が残すのは `X.alopex.lock` と空の `X.alopex.d/` だけで、`X.alopex` には何も書かない。この 2 つは、新しい版の次の書き込み用の open か close が消す（O5、O8）。v0.8.17 はロックファイルを意図して消さない（[`lock.rs` L163–L164](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/lock.rs#L163-L164)）。その理由は、ロックファイルを消すと別のプロセスが新しい inode をロックできることにある。新しい版は、ロックファイルの名前を消す前に必ず `X.alopex` の排他のロックを持ち、ロックの後に名前の先を確かめ直す（O3）ので、この問題は起きない。旧版の open がヘッダーの検査で止まるまでの間はモデルの外で、ここで論じた。
+
+v0.8.7 以前の版は単一ファイルを作らず、新しい版の `X.alopex` を見ないので、同時に動くことを締め出せない（§17）。
+
 - 旧規則で集合に入るファイルが読めない場合、旧形式で廃棄記録と出力の関係が判別できない場合は、何も書かず何も消さずに open を失敗させ、どのファイルが判別できないかをエラーに含める。
-- 新しい形式の `X.alopex` の隣に `X.alopex.d/` がある状態は、取り込みが確定点の後に止まった状態だけである。その `X.alopex.d/` は旧形式の残りとして消す（O5）。r9 の `AmbiguousLegacy` は要らなくなった。
-- 取り込みの正しさは、旧規則の読み手が返す行と、取り込んだ後の `X.alopex` が返す行が一致することで確かめる。期待値は旧規則の読み手から独立に作り、取り込みの手順から作らない。欠けた行と、選ばなかった方から余分に現れた行の両方を検出する（§13.1）。
+- 旧形式を採ったことの正しさは、旧規則の読み手が返す行と、採った後の `X.alopex` が返す行が一致することで確かめる。期待値は旧規則の読み手から独立に作り、採る手順から作らない。欠けた行と、選ばなかった方から余分に現れた行の両方を検出する（§13.1）。
 - `#920` の未公開ブランチ（`perf/920-read-opt`）が書いた表プロパティ `int_pk` / `int_pk_migrating` は公開版の形式ではないため、互換の対象にしない（§14 決定 8）。
-
-**費用。** 取り込みは、旧形式の全体を 1 回読み、新しい形式に 1 回書く。時間は DB の大きさに比例し、その間、書き込み用の open は終わらず、読み取り専用の open は `Locked` になる。旧形式のまま運転を続ける道（旧形式の上に新しい形式を重ねる r9 の方式）は、旧形式のファイルを新しい形式の中から参照する仕組みと、その途中状態の規則を要し、r1〜r9 の指摘の多くがそこから出た。取り込みの時間は §13.4 で測る。
 
 ### 5.8 ブロックファイルの境界と失敗の扱い
 
-L1 の中に、`X.alopex` への読み書きの唯一の入口となる trait を置き、本番とテストで同じコードを通す。lsm-tree の表は、この入口が渡すブロックの範囲に書き、ファイルの名前を持たない（§12。lsm-tree の書き込み先の差し替えは [lsm-tree issue #306](https://github.com/fjall-rs/lsm-tree/issues/306) の課題で、§17 で扱いを決める）。
+L1 の中に、`X.alopex` への読み書きの唯一の入口となる trait を置き、本番とテストで同じコードを通す。表の書き手は、表をこの入口が渡すブロックの範囲（`extent`）に書き、ファイルの名前を持たない（S8）。読み手は `extent` の位置から読む。
 
 ```rust
 pub trait BlockFile: Send + Sync {
@@ -444,7 +515,7 @@ pub enum FileError {
 pub struct FaultInjectingFile<F: BlockFile> { /* ... */ }
 ```
 
-名前の操作（ロック、旧形式の取り込みの `X.alopex.new` の rename と親ディレクトリの同期、`X.alopex.d/` と `X.alopex.new` の削除）は、open と取り込みの手順（O1〜O5）だけが行う。運転中の書き込みは名前を変えない。
+名前の操作（ロック、巻き戻し用のジャーナルの作成と削除、`X.alopex.new` の rename、親ディレクトリの同期、旧形式の名前の削除）は、開く手順と閉じる手順（O1〜O9）だけが行う。運転中の書き込みは名前を変えない。
 
 | 失敗 | 扱い（手本） |
 |---|---|
@@ -452,21 +523,21 @@ pub struct FaultInjectingFile<F: BlockFile> { /* ... */ }
 | 表のブロック・チェックポイントの書き込みか同期の失敗 | 版の書き手を停止状態にする。再試行しない（S9）。前のチェックポイントはそのまま残っている（F6 は古い方の枠にだけ書く）ので、再オープンはそこから続ける |
 | Flush・Compaction の出力の書き込みの失敗 | 出力を版に入れない。出力のブロックは `pending_outputs` から外れて空きに戻る（F5） |
 | ファイルの伸長（`grow`）の失敗 | 版の書き手を停止状態にする。伸ばした部分はどのチェックポイントにも載っていないので、再オープンは前の `block_count` で読む |
-| open・取り込み（O1〜O5）の失敗 | open を失敗させる。確定点（O4 の rename と親ディレクトリの同期）の前なら旧形式がそのまま正本、後なら新しい `X.alopex` が正本で、残りは次の書き込み用の open が消す（O5） |
-| close のチェックポイントの失敗 | close を失敗させ、ハンドルを停止状態にする。ファイルは前のチェックポイントとジャーナルで正しく開ける（F8）。ロックはプロセスの終了で外れる |
+| 開く手順（O1〜O7、O9）の失敗 | open を失敗させる。確定点（O4 のジャーナルの削除、O6 の rename と親ディレクトリの同期）の前なら旧形式がそのまま正本で、次の書き込み用の open がジャーナルから元に戻すか `X.alopex.new` を消す（O5、O7）。後なら新しい `X.alopex` が正本で、残りは次の書き込み用の open が消す（O5） |
+| close のチェックポイントの失敗 | close を失敗させ、ハンドルを停止状態にする。ファイルは前のチェックポイントとジャーナルで正しく開ける（F8）。ロックはプロセスの終了で外れる。`X.alopex.lock` が残っていれば、次の書き込み用の open が消す（O5） |
 
 同期の失敗の後に再試行して成功を返すことはしない（S9。fjall は同期の失敗の後の書き込みを拒否する）。停止状態の部品は、再オープンでだけ元に戻る。
 
 ### 5.9 障害モデルと規則の検証
 
-設計の正しさは、TLA+ のモデルで確かめる（§13.6）。モデルは、この節の障害の下で、§5.2 の F1〜F8 と §3.3 の O1〜O6 を遷移として実行し、到達できるすべての状態で不変条件が成り立つことを TLC で調べる。
+設計の正しさは、TLA+ のモデルで確かめる（§13.6）。モデルは、この節の障害の下で、§5.2 の F1〜F8 と §3.3 の O1〜O9 を遷移として実行し、到達できるすべての状態で不変条件が成り立つことを TLC で調べる。
 
 **障害モデル。**
 
 | 記号 | モデル | 停止後に残るもの | モデルでの扱い |
 |---|---|---|---|
 | K | プロセスの強制終了 | 完了したシステムコールの結果はすべて残る | P の特別な場合（すべてのブロックが「新しい」）として含まれる |
-| P | 電源断・OS の停止 | 同期済みのブロックは残る。同期していないブロックは、ブロックごとに独立に、古い内容・新しい内容・途中まで（チェックサムが合わない）のどれかになる。チェックポイントの枠も同じ。rename は古い名前か新しい名前のどちらか一方になる | `Crash`（SingleFileStore）、`Crash`（SingleFileOpen）。同期していないブロックの組み合わせをすべて探索する |
+| P | 電源断・OS の停止 | 同期済みのブロックは残る。同期していないブロックは、ブロックごとに独立に、古い内容・新しい内容・途中まで（チェックサムが合わない）のどれかになる。チェックポイントの枠も同じ。rename は古い名前か新しい名前のどちらか一方になる | `Crash`（SingleFileStore）、`PowerLoss`（SingleFileOpen）。同期していないブロックの組み合わせをすべて探索する |
 | W | 書き戻しの失敗 | 同期が失敗を返し、何が耐久化されたかが分からない | モデルにはない。S9 により部品を止め、以後その状態で書かない。止まった後の状態は P と同じ扱いで再オープンする |
 
 前提は 1 つで、あるブロックへの書き込みが、同期の有無にかかわらず、**他のブロックの内容を変えない**ことである（途中までの書き込みはそのブロックの中に留まる）。この前提は本書が置くもので、§13.1 の前提の試験で環境ごとに確かめる。
@@ -484,10 +555,20 @@ pub struct FaultInjectingFile<F: BlockFile> { /* ... */ }
 | F8 再オープンで Flush とチェックポイントを書いてから書き込みを受ける | `Restart` | `AckedSurvive` | `no_open_flush` |
 | F1・F8 記録の epoch | `Restart`（`Replay`） | `NoResurrection` | `no_epoch` |
 | O3 ロックの後に名前の先を確かめ直す | `Recheck` | `OneWriter` | `no_recheck` |
-| O4 `X.alopex.new` をロックしてから rename する | `Build`、`Rename` | `OneWriter` | `no_lock_new` |
-| O5 確定点の後に旧形式を消す | `DropEarly` | `DataReachable` | `drop_legacy_early` |
+| O4 ヘッダーを書き直す前にジャーナルを書く | `Adopt` | `DataReachable` | `no_journal` |
+| O4 ジャーナルと親ディレクトリを同期する | `Adopt` | `DataReachable` | `no_journal_sync` |
+| O4 ヘッダーの後、ジャーナルを消す前にファイルを同期する | `Adopt` | `DataReachable` | `no_sync_before_commit` |
+| O4 ジャーナルを消した後に親ディレクトリを同期してから旧形式を消す | `Adopt` | `AckedSurvive` | `no_dir_sync` |
+| O4 確定点の後に旧形式を消す | `Adopt` | `DataReachable` | `drop_legacy_early_adopt` |
+| O5 開くときに親ディレクトリを同期してから残りを消す | `Decide` | `AckedSurvive` | `no_open_dir_sync` |
+| O6 `X.alopex.new` をロックしてから rename する | `Build`、`Rename` | `OneWriter` | `no_lock_new` |
+| O6 確定点の後に旧形式を消す | `DropEarly` | `DataReachable` | `drop_legacy_early` |
+| O7 巻き戻しでファイルを元の長さに切り詰める | `Rollback` | `DataReachable` | `no_truncate` |
+| O7 ジャーナルの inode が同じファイルだけを巻き戻す | `Decide`、`Rollback` | `DataReachable` | `no_journal_ident` |
+| O8 close でロックファイルの名前を消す | `Close` | `SingleFileAtRest` | `keep_old_lock` |
+| O9 旧形式の名前がある間は `X.alopex.lock` もロックする | `Recheck`、`LockLegacy` | `OldAlone` | `no_legacy_lock` |
 
-F4（Flush）と F7（読み手が版を持つ）は、モデルの遷移そのもので、外した構成は作らない。F5 のうち `pending_outputs` の守りはモデルにない。モデルでは出力を書くことと版に入れることが 1 つの遷移で、その間がないからである（§13.6）。O2（ロックの種類）、O6（close）は `OneWriter`、`NoReaderBesideWriter`、`SingleFileAtRest` の正常系で確かめる。
+F4（Flush）と F7（読み手が版を持つ）は、モデルの遷移そのもので、外した構成は作らない。F5 のうち `pending_outputs` の守りはモデルにない。モデルでは出力を書くことと版に入れることが 1 つの遷移で、その間がないからである（§13.6）。O1、O2（ロックの対象と種類）は `OneWriter`、`NoReaderBesideWriter` の正常系で確かめる。
 
 ## 6. L2 MVCC とトランザクション
 
@@ -842,7 +923,7 @@ pub struct DerivedCacheKey {
 
 - 移行ジョブと保守ワーカーは背景のワーカーで実行し、`flush` / `close` などの同期 API の中でバッチを実行しない。同期 API に時間枠を与えて「残り時間で次のバッチを始めるか」を判断する方式は、1 回の同期で枠を超えうるため採らない。
 - `flush` は自分の MemTable の耐久化（Flush の版の永続化）だけを待つ。
-- `close` は実行中のバッチを中止（トランザクションの abort）して待ち、Flush とチェックポイントを書いてロックを外す（O6）。中止したバッチは次の open で再開点から続く。`close` の所要時間は、MemTable の Flush と abort の時間で決まり、DB の大きさにも移行の残量にも依存しない。
+- `close` は実行中のバッチを中止（トランザクションの abort）して待ち、Flush とチェックポイントを書いてロックを外す（O8）。中止したバッチは次の open で再開点から続く。`close` の所要時間は、MemTable の Flush と abort の時間で決まり、DB の大きさにも移行の残量にも依存しない。
 
 ## 11. レビュー指摘との対応
 
@@ -1006,6 +1087,27 @@ r9 はレビューに出していない。r10 は、r8 の指摘への対応を�
 
 r8 の指摘のうち、論理層（§6〜§10）、破損検出（§13.3）、性能計測（§13.4）に関するものは、r10 でも同じ扱いのまま残る。
 
+### 11.7 r10 から r11 への変更（レビュー前）
+
+r10 はレビューに出していない。依頼者の 2 つの問い（最初の書き込み用の open で全量を書き直すのか、巨大なデータを考えたか。Polars と DuckDB が対象とする大きさを考えたか）で、r10 が対象の大きさを見ておらず、旧形式の表の形式を誤って捉えていたことが分かった（§0.3）。
+
+| r10 | r11 |
+|---|---|
+| 最初の書き込み用の open で、旧形式の全体を新しい形式に 1 回書き直す。時間は DB の大きさに比例する | 旧形式の単一ファイルはその場で採る。表は動かさず、後ろにチェックポイントを足してヘッダーを書き直す（O4、§5.7）。時間は表の数で決まる。旧形式の表は Compaction が少しずつ置き換える（S13） |
+| 表は lsm-tree の SST の内容（§5.1） | 表は alopex の既存の SSTable。旧形式の単一ファイルはそのバイト列をそのまま持つので、その場で読める（S8） |
+| ロックは `X.alopex` だけ | 旧形式の名前がある間は、v0.8.17 と同じ `X.alopex.lock` もロックする（O9、D4） |
+| ロックファイルは作らない | 旧形式を採ったとき（O4 手順 7）、開くとき（O5）、閉じるとき（O8）にロックファイルの名前を消す |
+| ヘッダーに `db_uuid` | ヘッダーは旧形式と同じ 64 バイトの配置にし、`db_uuid` はチェックポイントに移す（§5.1） |
+
+モデルを書く途中で、次の 4 つの穴が見つかり、規則に入れた。
+
+1. ジャーナルを消した後、親ディレクトリを同期する前に電源が落ちると、ジャーナルが戻る。その前に旧形式の名前を消していると、戻ったジャーナルで巻き戻した旧形式のファイルから WAL の分が失われる。開くときに親ディレクトリを同期してから残りを消す（O5。`no_open_dir_sync` の反例）。
+2. 旧形式を採る途中で止まった後、旧形式の名前（`X.alopex.d/`、`X.alopex.lock`）が残っている間に、新しい版のプロセスが旧版のロックを取らずに開ける。旧形式の名前が残っている間は `X.alopex.lock` もロックする条件を、ファイルの形式だけでなく名前の有無にも広げた（O9）。
+3. 旧版は `X.alopex.lock` を作り直してロックできる。作り直したロックファイルは、新しい版の close が名前を消す（O8。`keep_old_lock` の反例）。モデルはロックファイルの世代を区別する。
+4. 旧形式を採った後に `X.alopex.new` が残る経路がある。O4 手順 6 で消す。
+
+また、v0.8.17 を読み直して、旧版が close で `X.alopex` を別のファイルに rename しうることを確かめた（[`container.rs` L290–L296](https://github.com/alopex-db/alopex/blob/62e890258a775a33f1e7d1fb823a6ac621938a88/crates/alopex-core/src/lsm/container.rs#L290-L296)）。そこで、巻き戻し用のジャーナルに inode を書き、同じファイルだけを巻き戻す（O7。`no_journal_ident` の反例）。
+
 ## 12. 用途別最適化の配置
 
 | 用途 | 置くレイヤー | 守る契約 |
@@ -1034,9 +1136,9 @@ r8 の指摘のうち、論理層（§6〜§10）、破損検出（§13.3）、�
 - **ジャーナルの部分書き込み。** commit の記録の書き込みを短い書き込みの後にエラーにし、次の要求がエラーになること、再オープン後の要求記録（§6.4）と応答済みの集合が一致すること。
 - **再利用の境界。** 古い `Version` を持つ読み手、書いて同期していないチェックポイント、同期済みのチェックポイントのそれぞれが参照するブロックが再利用されないこと（F5。`reuse_reader`、`reuse_pending`、`reuse_durable` の反例の筋を実装で再現する）。`pending_outputs` にある出力のブロックが、版に入るまで再利用されないこと（モデルにないので、この試験で確かめる）。TableCache の上限を 1 にしてリーダーを追い出した後も、古い読み手が読めること。
 - **取り込み。** `IngestReady` の後・commit 記録の前、記録の同期の後・メモリの版への導入の前、導入の後・次のチェックポイントの前で止め、取り込みが全件かゼロ件かであること。導入済みの取り込みを Compaction で置き換えた後に開き直しても、元のブロックを求めずに行が読めること（§5.3）。
-- **開く手順（O1〜O6）。** 実際のプロセスで、書き込み用の open 2 つ、書き込み用の open と読み取り専用の open、取り込み中の open と別の open を、ロックの取得の前後と rename の前後で止めながら走らせ、書き手が 2 つにならないこと、書き手と読み手が同時にならないこと（`SingleFileOpen` の `OneWriter`、`NoReaderBesideWriter`）。
-- **旧形式の取り込み（§5.7）。** 期待値は、v0.8.17 の公開版のバイナリで fixture を読んだ結果として、取り込みの手順とは独立に作る。§5.7 の表の各形式、checkpoint より後の応答済みの記録が旧形式の WAL にだけある fixture（SST にない行の挿入と、SST にある行の更新）、`X.alopex.d/` だけの fixture で、取り込みの各手順の後に止めて開き直し、旧版の読み手と全件が一致すること（欠落も、選ばなかった方からの復活もないこと）。確定点の前に止めたときは旧形式のファイルが変わっていないこと。判別できない fixture では、何も消さずに open が失敗すること。
-- **プロセス終了後の単一ファイル。** close の後、強制終了の後、電源断の後のそれぞれで、DB の名前のディレクトリに `X.alopex` 以外のものが残らないこと（取り込みの途中の停止で残る `X.alopex.new` と `X.alopex.d/` を除く。それは次の書き込み用の open が消すこと）。運転中のキャッシュと一時ファイルが、名前を持たないこと（C1）。`X.alopex` を写したものが単体で開け、全件と論理差分ログが元の DB と一致すること。
+- **開く手順（O1〜O9）。** 実際のプロセスで、書き込み用の open 2 つ、書き込み用の open と読み取り専用の open、旧形式を採っている open と別の open、v0.8.17 の公開版のバイナリと新しい版を、ロックの取得の前後、ジャーナルの各手順の前後、rename の前後で止めながら走らせ、書き手が 2 つにならないこと、書き手と読み手が同時にならないこと、旧版が動いている間に新しい版が読み書きしないこと（`SingleFileOpen` の `OneWriter`、`NoReaderBesideWriter`、`OldAlone`）。
+- **旧形式を採ること（§5.7）。** 期待値は、v0.8.17 の公開版のバイナリで fixture を読んだ結果として、採る手順とは独立に作る。§5.7 の表の各形式、checkpoint より後の応答済みの記録が旧形式の WAL にだけある fixture（SST にない行の挿入と、SST にある行の更新）、`X.alopex.d/` だけの fixture で、O4 と O6 の各手順の後に止めて開き直し、旧版の読み手と全件が一致すること（欠落も、選ばなかった方からの復活もないこと）。O4 の確定点の前に止めて巻き戻した後は、`X.alopex` のバイト列が元と一致すること。確定点の前に止めたとき、v0.8.17 のバイナリがそのまま開けること。確定点の後、v0.8.17 のバイナリが版のエラーを返し、`X.alopex` を変えないこと。O4 の各手順で、元の長さの中のバイト列がヘッダー以外変わらないこと。判別できない fixture では、何も消さずに open が失敗すること。
+- **プロセス終了後の単一ファイル。** close の後、強制終了の後、電源断の後のそれぞれで、DB の名前のディレクトリに `X.alopex` 以外のものが残らないこと（旧形式を採る途中の停止で残る `X.alopex-journal`、`X.alopex.new`、旧形式の名前と、旧版が新しい形式の DB を開こうとして残す `X.alopex.lock` と空の `X.alopex.d/` を除く。それは次の書き込み用の open か close が消すこと）。運転中のキャッシュと一時ファイルが、名前を持たないこと（C1）。`X.alopex` を写したものが単体で開け、全件と論理差分ログが元の DB と一致すること。
 - **ファイルの伸長。** 伸ばした直後、チェックポイントの前に止め、前の `block_count` で開けること。
 - **前提の試験。** 対応する各ファイルシステムで、あるブロックへの書き込みを途中で止めても他のブロックが変わらないこと、rename が電源断の後に古い名前か新しい名前のどちらか一方になること、rename の後に親ディレクトリを同期すれば電源断の後に残ることを、電源断と I/O エラーを再現できる環境（dm-flakey、dm-dust など）で確かめる。前提が確かめられない環境は対応環境に含めない。
 - **削除マーカー。** 保持と実際の除去を別の試験にする。出力が 0 件になる場合と、除去したキーが出力の範囲の外にある場合に、計画後・確定前に古い版を含む表が加わる順序を注入し、確定が拒否されること（§5.4）。
@@ -1084,7 +1186,8 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 | 大きなトランザクション | commit の時間 | 大きいほど悪い | 1（1 run 1 回） |
 | 一括投入 | rows/s | 小さいほど悪い | 1（1 run 1 回） |
 | 表の取り込み（§5.3） | 取り込み 1 回の時間（表の数 1、10、100 と版の大きさを変える）、チェックポイント 1 回の書き込みバイト数と同期の回数、同時に走る小さな commit の p99 の遅延 | 大きいほど悪い | 取り込みは 1（1 run 1 回）、小さな commit は 10,000 回 |
-| 旧形式の取り込み（§5.7） | 最初の書き込み用の open の時間（DB の大きさ 1 GB、10 GB） | 大きいほど悪い | 1（1 run 1 回） |
+| 旧形式を採ること（§5.7） | 単一ファイルをその場で採る最初の書き込み用の open の時間（DB の大きさ 10 GB、100 GB、1 TB と表の数を変える。時間が表の数で決まり、大きさによらないこと）。ディレクトリだけの旧形式を写す open の時間（1 GB、10 GB。v0.8.17 の close 1 回と比べる） | 大きいほど悪い | 1（1 run 1 回） |
+| 旧形式の表の読み取り | 採った直後と、全量の Compaction の後の、点検索と範囲走査（上の行と同じ指標） | 上の行と同じ | 上の行と同じ |
 | close と open | close の時間、異常終了の後の open の時間（ジャーナルの長さを変える） | 大きいほど悪い | 1（1 run 1 回） |
 
 - 状態を分けて測る: 新規作成、移行中、移行後 / cold、warm / 単独、並行負荷あり、長い読み取りの保持あり。
@@ -1098,25 +1201,27 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 
 ### 13.6 TLA+ による規則の検査
 
-規則 F1〜F8（§5.2）と O1〜O6（§3.3）は、設計の段階で TLA+ のモデルに書き、TLC で到達できるすべての状態を調べた。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)）。モデルの遷移には、本書の規則と同じ名前を付けている。
+規則 F1〜F8（§5.2）と O1〜O9（§3.3）は、設計の段階で TLA+ のモデルに書き、TLC で到達できるすべての状態を調べた。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)）。モデルの遷移には、本書の規則と同じ名前を付けている。
 
 | 台帳 | モデル | 確かめる性質（不変条件） |
 |---|---|---|
 | `formal/inventory/FM-STORAGE-001.md` | `formal/tla/storage/SingleFileStore.tla` | 電源断の後も開ける（`RecoverOpens`）。応答済みの書き込みが残る（`AckedSurvive`）。捨てた書き込みが戻らない（`NoResurrection`）。残るのは commit の順の前半（`CommitOrderPrefix`）。1 つの lsn に 1 行（`OneRowPerLsn`）。読み手の版のブロックが変わらない（`ReaderStable`）。メモリの版が表だけを指す（`VersionIntact`） |
-| `formal/inventory/FM-STORAGE-002.md` | `formal/tla/storage/SingleFileOpen.tla` | 書き手は 1 つ（`OneWriter`）。書き手は今の `X.alopex` に書く（`WriterOnLiveFile`）。書き手のいる DB を読み手が開かない（`NoReaderBesideWriter`）。取り込みの途中もデータが読める名前にある（`DataReachable`）。閉じた後は `X.alopex` だけ（`SingleFileAtRest`）。異常終了の後に残るものは `X.alopex.new` と旧形式だけ（`CrashLeftovers`） |
+| `formal/inventory/FM-STORAGE-002.md` | `formal/tla/storage/SingleFileOpen.tla` | 書き手は 1 つ（`OneWriter`）。書き手は今の `X.alopex` に書く（`WriterOnLiveFile`）。書き手のいる DB を読み手が開かない（`NoReaderBesideWriter`）。旧版が動いている間は新しい版が読み書きしない（`OldAlone`）。旧形式を採る途中も電源断の後も、データが読める（`DataReachable`）。応答した書き込みが巻き戻らない（`AckedSurvive`）。新しい版の書き手が閉じた後は `X.alopex` だけ（`SingleFileAtRest`）。異常終了の後に残るものは、旧形式を採る途中の名前と旧形式の名前だけ（`CrashLeftovers`） |
 
-**障害。** `SingleFileStore` の電源断は、同期していないブロックとチェックポイントの枠のそれぞれについて、古い内容・新しい内容・途中まで（チェックサムが合わない）のすべての組み合わせを残す（§5.9）。強制終了はその特別な場合である。`SingleFileOpen` の異常終了は、ロックを外し、同期していない rename を古い名前か新しい名前のどちらかにする。
+**障害。** `SingleFileStore` の電源断は、同期していないブロックとチェックポイントの枠のそれぞれについて、古い内容・新しい内容・途中まで（チェックサムが合わない）のすべての組み合わせを残す（§5.9）。強制終了はその特別な場合である。`SingleFileOpen` は、新しい版の 2 つのプロセスと v0.8.17 の 1 つのプロセスを持つ。異常終了はプロセスのロックを外す。電源断は、同期していない rename、ジャーナルの作成と削除、ヘッダーと後ろに足した領域の書き込みを、それぞれ古い状態か新しい状態のどちらかにする。
 
-**結果。** 固定版の TLC（alopex の CI と同じ v1.7.4、`tla2tools.jar` の SHA-1 `bee4a54f3ee3d4afc347c3240ec2d9e93b075104`）で、正常系の 7 構成すべてで誤りがなかった。各規則を 1 つずつ外した 10 構成は、すべて反例を出した（どの規則を外すとどの性質が破れるかは §5.9 の表）。状態数と反例の長さは alopex の `formal/evidence/FM-STORAGE-001_20261216_summary.md` と `FM-STORAGE-002_20261216_summary.md` にある。
+**結果。** 固定版の TLC（alopex の CI と同じ v1.7.4、`tla2tools.jar` の SHA-1 `bee4a54f3ee3d4afc347c3240ec2d9e93b075104`）で、`SingleFileStore` は正常系の 3 構成すべてで誤りがなく、規則を 1 つずつ外した 7 構成はすべて反例を出した（r10 から変えていない）。`SingleFileOpen` は、旧形式の 4 つの出発点（単一ファイル、サイドカーと単一ファイル、サイドカーだけ、v0.8.7 以前の印）と新しい形式から始める 5 構成すべてで誤りがなかった（最大の構成で生成した状態 約 1,000 万、異なる状態 約 260 万、深さ 72）。規則を 1 つずつ外した 13 構成は、すべて狙った不変条件の反例を出し、反例の手順を読んで、狙った穴であることを確かめた（どの規則を外すとどの性質が破れるかは §5.9 の表）。状態数と反例の長さは alopex の `formal/evidence/FM-STORAGE-001_20261217_summary.md` と `FM-STORAGE-002_20261217_summary.md` にある。
 
 **モデルにないもの。** 次はモデルの外で、§13.1 の試験か、実装の段階のモデルの拡張で扱う。
 
 - 取り込み（D3）と `pending_outputs`。モデルでは Flush と Compaction の出力を書くことと版に入れることが 1 つの遷移なので、出力を書いてから版に入れるまでの守り（`pending_outputs`）はモデルにない。取り込みの commit 記録と導入の順序もモデルにない。どちらも実装の段階でモデルを広げるか、§13.1 の再利用の境界と取り込みの試験で確かめる。
-- 旧形式の取り込みで、どの行を選ぶか（§5.7 の表）。モデルは取り込みの名前の手順だけを持つ。行の選び方は §13.1 の fixture で、旧版のバイナリを期待値にして確かめる。
+- 旧形式を採るときに、どの表と行を選ぶか（§5.7 の表）と、後ろに足した領域の中身。モデルは名前、ロック、ヘッダー、ジャーナル、ファイルの長さだけを持つ。表と行の選び方は §13.1 の fixture で、旧版のバイナリを期待値にして確かめる。足した領域は、最初のチェックポイントを同期した後は `SingleFileStore` のファイルとして扱う。
+- ブロックの境界に揃わない旧形式の表と、旧形式の領域のブロックの再利用（§5.1）。`SingleFileStore` のブロックは境界に揃っている。
+- 旧版が close の途中で止まって残す `X.alopex.tmp` と、旧版が新しい形式の DB を開こうとして残す空の `X.alopex.d/`。どちらも O5 か O8 が消すが、その名前はモデルにない。旧版の open がロックを取ってからヘッダーの検査で止まるまでの間もモデルにない（§5.7 で論じた）。v0.8.7 以前の版はロックを取らず、締め出せない。
 - キャッシュ（C1）。名前を持たないので、ファイルの状態に現れない。
 - 1 つのジャーナルのブロックに複数の記録を置くこと、ファイルの伸長と縮小。
 - ジャーナルの途中の媒体の破損。チェックサムが合わない記録をジャーナルの終わりとして扱う（LSM1 と同じ。S4）。その後ろにあった応答済みの記録は失われる。これは同期済みのブロックが後から壊れる媒体の故障で、電源断のモデルの外にある。
-- 範囲の小ささ。ブロック 4 つ、書き込み 3 つまで、チェックポイントの世代 4 つまで、電源断 2 回まで（構成ごとの値は台帳にある）。
+- 範囲の小ささ。`SingleFileStore` はブロック 4 つ、書き込み 3 つまで、チェックポイントの世代 4 つまで、電源断 2 回まで。`SingleFileOpen` は新しい版のプロセス 2 つ、open 5 回まで、旧版の open 1 回まで、電源断 1 回まで（構成ごとの値は台帳にある）。
 
 **実行。** alopex の作業ツリーで、`java -cp tla2tools.jar tlc2.TLC -config <cfg> <tla>` を各構成について実行する（台帳の Verification の行）。正常系で最も大きい構成（`SingleFileStoreReader.cfg`）は 4 コアで約 5 分かかる。
 
@@ -1203,33 +1308,35 @@ r9 までの §13.6 のうち、r10 でも同じ規則で成り立つものを�
 | 4 | 行配置の移行方式 | 新しい物理 ID + 段階をスキーマ世代として commit + バックフィル + `gc_safe_point` 後の回収 | TiDB の物理 ID と DDL reorg、F1 の中間状態と同じ。同じ物理キー空間での付け替えは旧世代の読み手と衝突する |
 | 5 | スキーマ世代の検証 | 表ごとの世代キーを、依存した表について読み取り集合に入れる | 検証と commit が同じ直列化区間になり、0 件更新も検証できる。別の検証フックを持たずに済む |
 | 6 | 保持 | `RetentionRegistry` に保持者を登録し、L2 が保持の対象ごとの下限（`mvcc_floor`、`changelog_floor`）と `gc_safe_point` を一か所で計算する | v0.9 の Changefeed、分散トランザクション、Range 複製が同じ仕組みに載る。読み手がいないときに下限が現在時刻まで進んで履歴を失うことがない |
-| 7 | ブロックファイルの境界 | L1 内部の `BlockFile` trait を `X.alopex` への読み書きの唯一の入口にし、lsm-tree の表もこれを通して書く（§5.8） | 本番と故障注入で同じコードを通せる。lsm-tree はファイルを直接開いて書くので、書き込み先を差し替える必要がある（lsm-tree issue #306） |
+| 7 | ブロックファイルの境界 | L1 内部の `BlockFile` trait を `X.alopex` への読み書きの唯一の入口にし、表の書き手もこれを通して書く（§5.8） | 本番と故障注入で同じコードを通せる。表の形式は既存の SSTable のままで、書き手が `<id>.sst` を作る代わりに `extent` に書くことだけを変える（S8） |
 | 8 | 互換の対象 | 公開版（v0.8.17 以前）の形式だけ。#920 の未公開ブランチが書いた `int_pk` / `int_pk_migrating` は対象外 | 互換の約束は公開版で保存したデータに対するもの。未公開ブランチの形式を残すと、旧配置と同じ物理キー空間での付け替えが再び必要になる |
 | 9 | カタログ解決のコスト | 世代をキーにした共有キャッシュ + `SchemaSnapshot` は表ごとに初回だけ解決 | キャッシュに当たれば追加コストは世代の比較 1 回、という見込みは仮説で、§13.4 の三者比較で確認する |
 | 10 | 同期 API と移行 | 移行と保守は背景ワーカー。同期 API は時間枠でバッチを実行しない | 1 回の同期 I/O で枠を超えうるため、枠では最大時間を保証できない |
 | 11 | 削除と再利用 | ブロックを再利用してよいのは、メモリの版、同期済みのチェックポイント、書き中のチェックポイント、読み手の版、`pending_outputs` のどれにもないときだけ。空きは版から導き、空きの一覧を持たない（F5） | LSM1 の再利用の条件（S3）と同じ。r2 の Blocker はすべて、持ち主の同意なしに消したことから出た。どの条件を外しても §13.6 で反例が出る |
-| 12 | 開く手順 | DB の名前は `X.alopex`、旧形式の間だけ `X.alopex.d/`。そのファイル自体を `flock` でロックし、ロックの後に名前の先を確かめ直す。取り込みは `X.alopex.new` をロックしてから rename する（O1〜O5） | LSM1 はロックを DB のファイル自体に取る（S6）。r9 の根の規則と根のロックは、名前が複数あったために要った。名前が 1 つなら比べる規則が要らない。確かめ直しと `X.alopex.new` のロックを外すと書き手が 2 つになることを §13.6 で確かめた |
+| 12 | 開く手順 | DB の名前は `X.alopex`、旧形式の間だけ `X.alopex.d/` と `X.alopex.lock` もある。`X.alopex` 自体を `flock` でロックし、ロックの後に名前の先を確かめ直す。旧形式の名前がある間は `X.alopex.lock` もロックする（O1〜O3、O9） | LSM1 はロックを DB のファイル自体に取る（S6）。v0.8.17 は `X.alopex.lock` だけをロックするので、それも取らないと旧版と同時に動く。確かめ直し、`X.alopex.new` のロック、旧版のロックのどれを外しても反例が出ることを §13.6 で確かめた |
 | 13 | 差分の履歴 | 論理差分ログを commit と同じ確定点で KV に書き、Changefeed の保持者で回収を止める | ジャーナルに依存すると、ブロックの再利用で再開に必要な履歴が失われる。KV にあれば `X.alopex` の表に入る |
 | 14 | 保持の解除 | 保持者の種別ごとに解除できる者と証拠を決め、`gc_safe_point` は永続化して単調にする | Changefeed の gap と、分散 txn の解決は意味が違う。下限が過去に戻ると回収済みの版を読もうとする |
 | 15 | 可視性の公開 | `commit_ts <= read_ts`、`visible_ts` は適用の後に進め、結果不明なら停止して再生で揃える | 同期後の適用失敗で部分状態を見せないため |
-| 16 | 規則の数 | ファイルの中は F1〜F8、開く手順は O1〜O6 だけで決める。手本の手順を採り、手本と違う 3 か所（D1〜D3）だけを自分で決める | r1〜r9 の指摘は、自分で組み立てた手順から出ていた。r10 は自分で決めるものを要件が強いる 3 か所に絞った |
+| 16 | 規則の数 | ファイルの中は F1〜F8、開く手順は O1〜O9 だけで決める。手本の手順を採り、手本と違う 4 か所（D1〜D4）だけを自分で決める | r1〜r9 の指摘は、自分で組み立てた手順から出ていた。自分で決めるものを要件が強いる 4 か所に絞った。D4 は、旧版のバイナリとの関係を r10 が見落としていたので足した（§11.7） |
 | 17 | 単体で渡せる境界 | 単体で渡せるのは、どのプロセスも開いていない間の `X.alopex` を写したものだけ。書き込み用に開いている間に写したものは対応しない | 写す途中でもブロックが書き換わるので、写したものはどの時点の状態にもならない。閉じた後なら `X.alopex` 1 つが DB の全部で、写すだけで渡せる（r9 の export は要らなくなった） |
 | 18 | 運転中の回収 | 版の参照カウントと `pending_outputs` だけで再利用を決める。回復でブロックやファイルを列挙して分類しない | 空きは版から導くので、分類が要らない（F5）。RocksDB の obsolete file、Pebble の zombie から obsolete への遷移と同じ考え方 |
 | 19 | 版の書き手（§5.4） | 版を変える操作は 1 つの書き手が 1 つずつ、直前の版に対して前提を検証してから反映する。ロック順は「commit の直列化区間 → 版の書き手」だけ | Pebble の `logLock`、RocksDB の `LogAndApply` の書き手の列と同じ。r6 までの入場券と収束の順序は、手順ごと削除した |
 | 20 | 依存の前の耐久化 | 記録を根拠に別の永続状態を変える前に、その記録を耐久化する。耐久化は「このプロセスが書き、その同期が成功した」ことでだけ作る。同期の失敗は致命で再試行しない（S9）。回復は新しい epoch で書き、Flush とチェックポイントを書いて同期してから書き込みを受ける（F8、S7） | r4〜r6 の Blocker は、読めた記録を耐久化を確かめずに根拠にしたことから出た。F8 の Flush を外すと応答済みの書き込みが失われ、epoch を外すと捨てた書き込みが戻ることを §13.6 で確かめた |
-| 21 | 規則の検証 | F1〜F8 と O1〜O6 を TLA+ で書き、電源断で同期していないブロックが残る・消える・途中で切れるのすべての組み合わせを TLC で探索する。規則を 1 つずつ外した構成が反例を出すことも確かめる。モデルは AlopexDB の他のモデルと同じく alopex の `formal/` に置く（§13.6） | AlopexDB は並行性と障害回復の要件を TLA+ で検査する。r9 までの Python のモデルはこの慣行に従っておらず、削除した。前例（#282 など）でモデルは alopex の `formal/` にあり、docs には置いていない |
+| 21 | 規則の検証 | F1〜F8 と O1〜O9 を TLA+ で書き、電源断で同期していないブロックが残る・消える・途中で切れるのすべての組み合わせを TLC で探索する。規則を 1 つずつ外した構成が反例を出すことも確かめる。モデルは AlopexDB の他のモデルと同じく alopex の `formal/` に置く（§13.6） | AlopexDB は並行性と障害回復の要件を TLA+ で検査する。r9 までの Python のモデルはこの慣行に従っておらず、削除した。前例（#282 など）でモデルは alopex の `formal/` にあり、docs には置いていない |
 | 22 | v0.9 の範囲 | Changefeed は保持の契約と論理差分ログの境界だけ、follower read は `begin_at` の照合の契約だけを本書の範囲にする（§17） | 検証すべき範囲を、v0.9 で実装するものに絞る |
-| 23 | 由来の識別 | ヘッダーの `db_uuid` と、記録とチェックポイントの `epoch` だけにする | r9 の `run_id`、`closed_run_id`、移す元の識別は、複数の名前を比べるために要った。名前が 1 つになったので要らない。epoch は、再利用したジャーナルのブロックに残る古い記録を見分けるために要る（D1） |
+| 23 | 由来の識別 | チェックポイントの `db_uuid` と、記録とチェックポイントの `epoch` だけにする | r9 の `run_id`、`closed_run_id`、移す元の識別は、複数の名前を比べるために要った。名前が 1 つになったので要らない。`db_uuid` をヘッダーでなくチェックポイントに置くのは、ヘッダーを旧形式と同じ配置にするためである（§5.1）。epoch は、再利用したジャーナルのブロックに残る古い記録を見分けるために要る（D1） |
 | 24 | 版の自己完結 | チェックポイントは、それだけで物理状態を復元できる全量を持つ。論理状態に依存する物理変更は、依存する位置を反映の前の検査（`requires_lsn`）にし、版の書き手は `flushed_lsn` がそれに届くまで反映しない（§5.4） | r5 は Reclaim の Edit が WAL にだけある論理状態に依存した。`requires_lsn` はチェックポイントに書かず、版の書き手の検査にだけ使う |
 | 25 | 失敗の扱い | 同期や書き込みが失敗した操作は、結果を不明として部品を停止状態にし、再オープンの F8 に決めさせる。運転中に元に戻す手順は持たない（§5.8） | 前のチェックポイントは F6 で古い方の枠にあるので、どこで止まっても再オープンで続けられる。r5〜r7 の、結果が不明な操作の後に元に戻す手順や結果を確かめる API は要らなくなった |
-| 27 | ロック | `X.alopex`（なければ旧形式の `X.alopex.d/`）自体に `flock` を取る。書き込みは排他、読み取り専用は共有、取れなければ待たずに `Locked`（O2）。ロックファイルは作らない | LSM1 と同じくロックを DB のファイル自体に取る（S6）。ロックはプロセスの終了で OS が外すので、異常終了の後に残るものがない |
+| 27 | ロック | `X.alopex`（なければ旧形式の `X.alopex.d/`）自体に `flock` を取る。書き込みは排他、読み取り専用は共有、取れなければ待たずに `Locked`（O2）。旧形式の名前がある間だけ `X.alopex.lock` も使い、新しい形式になり稼働中のサイドカーがなくなったら名前を消す（O4、O5、O8、O9） | LSM1 と同じくロックを DB のファイル自体に取る（S6）。ロックはプロセスの終了で OS が外す。`X.alopex.lock` は旧版を締め出すために要り、消してよい理由は §5.7 にある |
 | 26 | 順序の領域（§6.4） | 1 つの L2 は 1 つの順序の領域で、時刻が戻る適用は `OutOfOrderApply` で拒否する。複数の Range の同居は v0.9 では実現せず、満たすべき 3 つの契約だけを定める | 同居の実現には、領域ごとの単調性、FIFO、安全な上限を一度に設計する必要があり、v0.9 の基盤の範囲を超える（alopex-db/alopex#440） |
+| 28 | 旧形式の移し方 | 旧形式の単一ファイルは、表を動かさずにその場で採り（O4）、表は Compaction が少しずつ新しい形式に書き直す（S13）。コンテナを持たない旧形式だけを写す（O6）。旧版へ戻す道は作らない | 対象の大きさは約 1 TB（§0.3）で、open で全量を書き直すと時間が DB の大きさに比例する。DuckDB は版の更新でヘッダーだけを書き直し（S12）、RocksDB は新しい表の形式を新しく書く表にだけ使う（S13）。旧形式の表はそのバイト列のまま読める（S8） |
 
 ## 15. 参考実装
 
 | 本書の要素 | 参考実装 |
 |---|---|
 | 1 つのファイルの中のブロック、2 つの枠のチェックポイント、ブロックの再利用、ジャーナルの再生、close、ロック | SQLite の LSM1 拡張（[`ext/lsm1/` at `3f523613`](https://github.com/sqlite/sqlite/tree/3f523613528194d3487853ed6e5367c6f215ec4f/ext/lsm1)。§3.6.1 の S1〜S6） |
+| 途中で止まった書き換えの巻き戻し、形式の版の更新、表の形式の移行 | SQLite の pager のジャーナル（§3.6.1 の S11）、DuckDB の `single_file_block_manager.cpp`（S12）、RocksDB の `format_version`（S13） |
 | 回復の Flush、同期の失敗 | RocksDB（`avoid_flush_during_recovery`）、fjall（同期の失敗の後の書き込みの拒否）。§3.6.1 の S7、S9 |
 | 取り込みファイルの可視性 | RocksDB（IngestExternalFile と global seqno） |
 | 読み手の組の固定、リーダー資源 | RocksDB（SuperVersion、TableCache と `max_open_files`）、fjall（DescriptorTable） |
@@ -1251,11 +1358,12 @@ r9 までの §13.6 のうち、r10 でも同じ規則で成り立つものを�
 | [alopex-db-design-spec.md](../concepts/alopex-db-design-spec.md) | §3.1 LSM-Tree Storage Engine | `X.alopex` の配置、チェックポイント、ジャーナル、回復、TableCache、開く手順を本書 §3.3、§5 に合わせる。§3.1.2 の「最下層では削除マーカーを即時除去」を §5.5 の条件に改める |
 | 同上 | §3.2 Transaction Manager | commit パイプライン、`ReadView`、保持の契約を本書 §6 に合わせる |
 | [file-format-comparison.md](../tech/file-format-comparison.md) | Alopex 単一最終ファイル方針 | 「確定した状態は単一ファイル」は変えない。運転中も `X.alopex` 1 つで、キャッシュと一時ファイルは名前を持たないことを、本書 §3.3 への参照として加える |
-| alopex リポジトリ `docs/single-file-convergence.md` | 起動時の判定 | 「`lsm.wal` の有無」による判定を、§3.3 の開く手順と §5.7 の取り込みに改める（実装時） |
+| alopex リポジトリ `docs/single-file-convergence.md` | 起動時の判定、ロックファイル | 「`lsm.wal` の有無」による判定を、§3.3 の開く手順と §5.7 の旧形式を採る手順に改める。ロックファイルを残す D8 を、新しい形式になった後は消す扱い（§5.7）に改める（実装時） |
 
 ## 17. 非目標
 
-- **旧形式の上での運転。** 旧形式は最初の書き込み用の open で 1 回だけ新しい形式に書き直す（§5.7）。旧形式のファイルを新しい形式から参照し続ける方式は採らない。書き直しの時間は DB の大きさに比例し、§13.4 で測る。
+- **旧版へ戻すこと。** 旧形式を採った後の `X.alopex` は、旧版（v0.8.8〜v0.8.17）では開けない。旧版は版のエラーを返し、ファイルを変えない（§3.3）。新しい形式から旧形式へ書き出す道は作らない。
+- **v0.8.7 以前の版との同時の起動。** v0.8.7 以前の版はロックファイルを使わず、新しい版の `X.alopex` を見ないので、締め出せない（§5.7）。
 - **書き込み用に開いている間の `X.alopex` を写して使うこと。** 写す途中でブロックが書き換わるので、写したものはどの時点の状態にもならない。単体で渡すのは、どのプロセスも開いていない間の `X.alopex` である（決定 17）。
 - **複数のプロセスからの同時の読み書き。** 書き込み用の open は `X.alopex` を排他でロックし、他のプロセスの open は `Locked` で失敗する（O2）。読み取り専用の open どうしは共有できる。書き手のいる DB を別のプロセスから読む仕組みは作らない。`flock` が使えない環境では、書き込み用の open を `Unsupported` で失敗させる。
 - クラスタ層の Range 分割・移動、Changefeed の配送、分散トランザクションの協調そのもの。本書は、それらが載る確定点・保持・時刻・適用位置の境界だけを定める（§6.4）。
@@ -1266,11 +1374,11 @@ r9 までの §13.6 のうち、r10 でも同じ規則で成り立つものを�
 - **複数の Range を 1 つの L2 に同居させること。** 本書は、1 つの L2 を 1 つの順序の領域とし、時刻が戻る適用を拒否する（§6.4）。同居の実現は [alopex-db/alopex#440](https://github.com/alopex-db/alopex/issues/440) の範囲とし、本書は満たすべき 3 つの契約と契約試験だけを定める。
 - **前提を確かめられない環境。** あるブロックへの書き込みが他のブロックを変えないこと、rename が古い名前か新しい名前のどちらか一方になること、親ディレクトリの同期で rename が耐久化されることを、§13.1 の前提の試験で確かめられない環境は対応しない。
 - **ジャーナルの途中の媒体の破損からの回復。** チェックサムの合わない記録をジャーナルの終わりとして扱う（LSM1 と同じ。§13.6）。同期済みのブロックが後から壊れる故障で、その後ろの応答済みの記録が失われることは防がない。
-- **lsm-tree の上流の変更。** 書き込み先を `BlockFile` に差し替える変更（§5.8）は、まず alopex の中で lsm-tree の書き込みの入口を包んで行う。上流の [lsm-tree issue #306](https://github.com/fjall-rs/lsm-tree/issues/306) に合わせるかは、実装の段階で決める。
+- **ディレクトリの DB。** v0.8.17 の、単一ファイルを使わずディレクトリを DB とする使い方は、本書の対象にしない。本書の旧形式は、`X.alopex` の名前を持つ DB の名前（`X.alopex`、`X.alopex.d/`、`X.alopex.lock`）だけである。
 
 ## 18. 実装順
 
-1. L1: `BlockFile`（故障注入を含む。§5.8）、`X.alopex` の配置とチェックポイント（§5.1、F6）、ジャーナル（F1〜F3、D1）、ブロックの再利用（F5）、回復（F8）、版の書き手（§5.4）、lsm-tree の書き込み先の差し替え、開く手順とロック（O1〜O6）、旧形式の取り込み（D2、§5.7）、TableCache。alopex の `formal/scenarios/FM-STORAGE-001.md` と `FM-STORAGE-002.md` の各行に、対応する実装の試験を書き入れ、§13.1 の障害注入で確かめる。B1・B3 と §13.1。
+1. L1: `BlockFile`（故障注入を含む。§5.8）、`X.alopex` の配置とチェックポイント（§5.1、F6）、ジャーナル（F1〜F3、D1）、ブロックの再利用（F5）、回復（F8）、版の書き手（§5.4）、表の書き手の書き込み先の差し替え（S8）、開く手順とロック（O1〜O9）、旧形式を採ることと巻き戻し用のジャーナル（D2、D4、§5.7）、TableCache。alopex の `formal/scenarios/FM-STORAGE-001.md` と `FM-STORAGE-002.md` の各行に、対応する実装の試験を書き入れ、§13.1 の障害注入で確かめる。B1・B3 と §13.1。
 2. L2: commit パイプラインと `applied_lsn`・`visible_ts`・停止状態、範囲の読み取り、`ReadView` と SuperVersion、`RetentionRegistry` と `gc_safe_point`、取り込みの確定（差分 D3）、順序の領域と `OutOfOrderApply`、論理差分ログ、要求記録。§13.1 の取り込み・保持者と §13.2 の pin。
 3. L3: 表ごとの世代キー、物理 ID、`SchemaSnapshot` と依存の登録。B2。
 4. L4: `RowCodec`、`KeyAccessPlan`、論理差分の正規形、直接呼び出しの削除。B5。
@@ -1280,9 +1388,14 @@ r9 までの §13.6 のうち、r10 でも同じ規則で成り立つものを�
 
 ### 参照ファイル一覧
 
-確認基点 `77cb4b6b` の主な実装箇所（r10 の検査モデルは alopex の `formal/tla/storage/`）:
+確認基点 `77cb4b6b` の主な実装箇所（r11 の検査モデルは alopex の `formal/tla/storage/`）:
 
 - `crates/alopex-core/src/lsm/{mod.rs, compact.rs, container.rs, snapshot.rs}`
 - `crates/alopex-core/src/storage/publication.rs`、`crates/alopex-core/src/row_key_range.rs`
 - `crates/alopex-sql/src/catalog/{persistent.rs, table.rs}`、`crates/alopex-sql/src/storage/key.rs`、`crates/alopex-sql/src/executor/{mod.rs, dml/row_key_migration.rs}`
 - `crates/alopex-embedded/src/{lib.rs, hnsw_cache.rs}`、`crates/alopex-server/src/http/hnsw.rs`
+
+旧形式（公開版 v0.8.17、`62e89025`）の確認箇所:
+
+- `crates/alopex-core/src/storage/format/{header.rs, mod.rs, reader.rs, footer.rs}`
+- `crates/alopex-core/src/lsm/{container.rs, lock.rs, mod.rs, sstable.rs}`
