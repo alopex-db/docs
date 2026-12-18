@@ -332,7 +332,7 @@ manifest を足すのは、§3.6.2 の 3 番目の食い違い（集合を `sst/
 
 ### 5.2 規則
 
-L1 の手順は、出荷済みの手順と、次の 12 の規則で決まる。TLA+ のモデル FM-STORAGE-003 は、各規則を同じ名前で持ち、規則ごとに外すための定数を持つ（§5.9）。r15 で比べた方式 (b) の規則（R-B-SYNC1、R-B-HDR、R-B-REUSE）は r16 のモデルから外した（§3.6.3）。
+L1 の手順は、出荷済みの手順と、次の 12 の規則で決まる。TLA+ のモデル FM-STORAGE-003 は、各規則を同じ名前で持つ。R-A-FOOT と R-A-REWRITE は遷移そのものなので、残りの 10 の規則にだけ外すための定数がある（§5.9）。r15 で比べた方式 (b) の規則（R-B-SYNC1、R-B-HDR、R-B-REUSE）は r16 のモデルから外した（§3.6.3）。
 
 | 規則 | 内容 | 手本 |
 |---|---|---|
@@ -367,7 +367,7 @@ L1 の手順は、出荷済みの手順と、次の 12 の規則で決まる。T
 - 旧版との境は 3 つの規則で閉じる。R-FENCE は、新しい版のサイドカーを v0.8.17 が開けないようにし、その `lsm.wal` を manifest の後でしか公開しない。R-MIG は、v0.8.17 が書いたかもしれないサイドカーで、新しい版が書いた manifest を信用しない。R-VER と R-MAT は、close の後の `X.alopex` を v0.8.17 が正しく読めるようにする。
 - close の追記は 4 つの規則で閉じる。R-A-APPEND は、基準の footer にある表を二度書かない。R-A-SYNC1 は、選ばれうる footer が指すものを footer より先に耐久化する。R-PRUNE の 1 回目の同期は、`lsm.wal` を消す時点で新しい footer が耐久化されていることを保証する。R-A-OPEN の L は、末尾の追記が途中で止まったときに戻る footer を、走査せずに決め、L を進める前に、進めた先を耐久化する。
 
-**規則を 1 つ外すと何が起きるか。** モデルで規則を 1 つずつ外し、全部で反例を確かめた（§13.6 の表）。たとえば、R-FENCE の順を逆にすると、`lsm.wal` を置いた直後の強制終了で manifest のないサイドカーが残り、開けない。R-MIG で manifest を読むと、置き換えの途中の強制終了の後に v0.8.17 がそのサイドカーに書き、新しい版が古い manifest で開いて、その書き込みが見えない。R-MAN がなく `sst/` の一覧で集合を決めると、Compaction が入力を 1 つずつ消す途中の強制終了で、消した値が戻る。R-A-APPEND が表の置き場を manifest で決めると、R-A-REWRITE の後に開き直した close が、すでに `X.alopex` にある表をもう一度足し、footer に同じ表が 2 回載る。R-A-SYNC1 を r15 のとおりセクションの後だけにすると、電源断で footer だけが残り、それが指す SectionIndex が切れて開けない。R-A-OPEN が同期せずに L を進めると、その後の電源断で L が指す footer が消え、開けない。
+**規則を 1 つ外すと何が起きるか。** 外すための定数がある 10 の規則を 1 つずつ外した 15 の構成は、どれも反例になった（§13.6 の表）。たとえば、R-FENCE の順を逆にすると、`lsm.wal` を置いた直後の強制終了で manifest のないサイドカーが残り、開けない。R-MIG で manifest を読むと、置き換えの途中の強制終了の後に v0.8.17 がそのサイドカーに書き、新しい版が古い manifest で開いて、その書き込みが見えない。R-MAN がなく `sst/` の一覧で集合を決めると、Compaction が入力を 1 つずつ消す途中の強制終了で、消した値が戻る。R-A-APPEND が表の置き場を manifest で決めると、R-A-REWRITE の後に開き直した close が、すでに `X.alopex` にある表をもう一度足し、footer に同じ表が 2 回載る。R-A-SYNC1 を r15 のとおりセクションの後だけにすると、電源断で footer だけが残り、それが指す SectionIndex が切れて開けない。R-A-OPEN が同期せずに L を進めると、その後の電源断で L が指す footer が消え、開けない。
 
 ### 5.3 取り込み（論理変更に属する表）
 
@@ -1046,11 +1046,11 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 
 ### 13.6 TLA+ による規則の検査
 
-§5.2 の 12 の規則は、設計の段階で TLA+ のモデル FM-STORAGE-003 に書き、TLC で到達できるすべての状態を調べた。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)、[alopex-db/alopex@49d5f1cf](https://github.com/alopex-db/alopex/commit/49d5f1cfc7f8dd6a706359f3f5d2fa4bc751f6f0)）。モデルの遷移と定数には、本書の規則と同じ名前を付けている（§5.9 の表）。
+§5.2 の 12 の規則は、設計の段階で TLA+ のモデル FM-STORAGE-003 に書き、TLC で到達できるすべての状態を調べた。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)、[alopex-db/alopex@aec742f5](https://github.com/alopex-db/alopex/commit/aec742f5250f78197d99f2afb57215b0a887e55f)）。モデルの遷移と定数には、本書の規則と同じ名前を付けている（§5.9 の表）。
 
 | 台帳 | モデル | 確かめる性質（不変条件） |
 |---|---|---|
-| [`formal/inventory/FM-STORAGE-003.md`](https://github.com/alopex-db/alopex/blob/49d5f1cfc7f8dd6a706359f3f5d2fa4bc751f6f0/formal/inventory/FM-STORAGE-003.md) | [`formal/tla/storage/SidecarConvergence.tla`](https://github.com/alopex-db/alopex/blob/49d5f1cfc7f8dd6a706359f3f5d2fa4bc751f6f0/formal/tla/storage/SidecarConvergence.tla) | `AckedSurvive`、`RecoverOpens`、`OldNeverWrong`、`NewReadsAtRest`、`SingleFileAtRest`、`OldReadsAtRest`、`UniqueRest`（意味は §5.9） |
+| [`formal/inventory/FM-STORAGE-003.md`](https://github.com/alopex-db/alopex/blob/aec742f5250f78197d99f2afb57215b0a887e55f/formal/inventory/FM-STORAGE-003.md) | [`formal/tla/storage/SidecarConvergence.tla`](https://github.com/alopex-db/alopex/blob/aec742f5250f78197d99f2afb57215b0a887e55f/formal/tla/storage/SidecarConvergence.tla) | `AckedSurvive`、`RecoverOpens`、`OldNeverWrong`、`NewReadsAtRest`、`SingleFileAtRest`、`OldReadsAtRest`、`UniqueRest`（意味は §5.9） |
 
 **モデルが持つもの。**
 
@@ -1110,7 +1110,7 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 - v0.8.6 の印と、v0.8.7 以前の DB。
 - 範囲の小ささ。キー 2 つ、時刻 3 まで、表 4 つ、open 3 回、強制終了と電源断は合わせて 2 回まで。
 
-**実行。** alopex の `formal/tla/storage` で、各構成について `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SidecarConvergence.tla` を実行する（台帳の Verification の行）。外した構成は `-workers 1` で実行する。結果の記録は [`formal/evidence/FM-STORAGE-003_20261218_summary.md`](https://github.com/alopex-db/alopex/blob/49d5f1cfc7f8dd6a706359f3f5d2fa4bc751f6f0/formal/evidence/FM-STORAGE-003_20261218_summary.md) にある。
+**実行。** alopex の `formal/tla/storage` で、各構成について `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SidecarConvergence.tla` を実行する（台帳の Verification の行）。外した構成は `-workers 1` で実行する。結果の記録は [`formal/evidence/FM-STORAGE-003_20261218_summary.md`](https://github.com/alopex-db/alopex/blob/aec742f5250f78197d99f2afb57215b0a887e55f/formal/evidence/FM-STORAGE-003_20261218_summary.md) にある。
 
 ### 13.7 論理層と版の書き手の最悪の割り込み手順
 
