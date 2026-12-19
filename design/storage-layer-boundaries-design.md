@@ -1,9 +1,9 @@
 # ストレージ層の境界設計 (Storage Layer Boundaries)
 
-> Status: **Draft r19 (設計提案)** / 2026-12-19
+> Status: **Draft r20 (設計提案)** / 2026-12-19
 > 対象: alopex-core / alopex-sql / alopex-embedded / alopex-server / alopex-py（Alopex DB v0.9.0）
 > 起点: [alopex#920](https://github.com/alopex-db/alopex/issues/920)（読み書き経路と用途別ストレージ配置の最適化）と[そのレビュー](https://github.com/alopex-db/alopex/issues/920#issuecomment-7719794003)
-> 改訂: r15 は、L1（永続化層）を、出荷済みの v0.8.8 の方式（サイドカー `X.alopex.d/` と単一ファイル `X.alopex` への収束）から組み直した。r11〜r13 が自分で作ったブロックの形式、移行の記録、ロックファイルの削除はすべて取り下げた（§0.2）。経緯は §0.1、取り下げたものと残したものは §11.2 にある。r16 は、r15 の検査モデルのレビューで見つかった穴を、手本のある 12 の規則で閉じ、規則と同じ名前でモデルを作り直した（§0.3、§5.2、§13.6）。r17 は、r15 の設計書のレビューで残った指摘のうち、名前の公開の途中の状態と残るファイルを、手本のある規則 R-PUB、R-STAGE と R-PRUNE の 2 段目で閉じ、close の約束を「`X.alopex` の完成」と「サイドカーの後始末」に分けた（§0.4、§3.3.1、§5.2）。r18 は、残る 12 件を 5 つの原因にまとめ、開くときにサイドカーが記録した位置の footer だけを使うこと、採番と所有の位置、commit の受付と close・`converge()` の境、結果の分からない取り込み、記録の形式と自己検査を、手本のある規則 R-SEQ、R-ADMIT、R-CONV、R-UNC、R-REC、R-SST と R-A-OPEN、R-PRUNE の変更で閉じた。R-A-SYNC1 はいらなくなったので外した（§0.5、§5.2）
+> 改訂: r15 は、L1（永続化層）を、出荷済みの v0.8.8 の方式（サイドカー `X.alopex.d/` と単一ファイル `X.alopex` への収束）から組み直した。r11〜r13 が自分で作ったブロックの形式、移行の記録、ロックファイルの削除はすべて取り下げた（§0.2）。経緯は §0.1、取り下げたものと残したものは §11.2 にある。r16 は、r15 の検査モデルのレビューで見つかった穴を、手本のある 12 の規則で閉じ、規則と同じ名前でモデルを作り直した（§0.3、§5.2、§13.6）。r17 は、r15 の設計書のレビューで残った指摘のうち、名前の公開の途中の状態と残るファイルを、手本のある規則 R-PUB、R-STAGE と R-PRUNE の 2 段目で閉じ、close の約束を「`X.alopex` の完成」と「サイドカーの後始末」に分けた（§0.4、§3.3.1、§5.2）。r18 は、残る 12 件を 5 つの原因にまとめ、開くときにサイドカーが記録した位置の footer だけを使うこと、採番と所有の位置、commit の受付と close・`converge()` の境、結果の分からない取り込み、記録の形式と自己検査を、手本のある規則 R-SEQ、R-ADMIT、R-CONV、R-UNC、R-REC、R-SST と R-A-OPEN、R-PRUNE の変更で閉じた。R-A-SYNC1 はいらなくなったので外した（§0.5、§5.2）。r19 は、後段の文を規則表に合わせ、モデルが成功を返す位置を直した（§0.6）。r20 は、r19 の再レビューの Low 4 件を直した（§11.7）
 > 関連: [alopex-db-design-spec.md §3.1 / §3.2](../concepts/alopex-db-design-spec.md),
 > [file-format-comparison.md「Alopex 単一最終ファイル方針」](../tech/file-format-comparison.md),
 > [単一 `.alopex` ファイルへの収束（v0.8.8）](https://github.com/alopex-db/alopex/blob/f172b390912e8cbd91ea224da5eb1bbddbf0c51a/docs/single-file-convergence.md),
@@ -21,7 +21,7 @@
 2. 旧版（v0.8.17 以前の公開版）で保存されたデータを読めること、そのデータを新しい配置へ置き換えられること。依頼者の要件は次のとおりである（2026-12-14、2026-12-16 の依頼者の言葉）。「旧バージョンで保存されている互換性を保つこと、そのレイアウトで読み込みはできること、新しいレイアウトにスムーズに置換できる事」「プロセスが生きている間の、一時ファイルやキャッシュを認めると言っています。プロセス終了後に単一ファイルである要件は変えていません」。
 3. v0.9 のクラスタ基盤（Multi-Raft の Range 配置 [alopex-db/alopex#440](https://github.com/alopex-db/alopex/issues/440)、分散 Changefeed [alopex-db/alopex#441](https://github.com/alopex-db/alopex/issues/441)、ノード間の協調 [alopex-db/alopex#187](https://github.com/alopex-db/alopex/issues/187)、分散の可視性と再試行 [alopex-db/alopex#274](https://github.com/alopex-db/alopex/issues/274) / [alopex-db/alopex#275](https://github.com/alopex-db/alopex/issues/275)）が、作り直しなしに載る土台とする。クラスタの実装そのものは本書の範囲外で、受け渡す境界だけを予約する（§6.4）。
 
-### 0.1 r1〜r19 の経緯
+### 0.1 r1〜r20 の経緯
 
 | 版 | 受けたレビュー | 主な変更 |
 |---|---|---|
@@ -35,6 +35,7 @@
 | r17 | r15 の設計書（22 件のうち r16 で閉じなかった 16 件） | 名前の公開の途中の状態をモデルに足し、R-PUB、R-STAGE、R-PRUNE の 2 段目を手本から決め、close の約束を分けた（§0.4） |
 | r18 | r15 の設計書（r17 で閉じなかった 12 件） | 開くときに記録した位置の footer だけを使い、採番と所有の位置、commit の受付、`converge()` の約束、結果の分からない取り込み、記録の形式を手本から決めた（§0.5） |
 | r19 | r18 の設計書と検査モデルの再レビュー（設計書 4 件、モデル 2 件） | 規則は変えず、外した規則と変えた規則を述べていた後段の文を規則表に合わせ、R-REC の手本の引用を直し、モデルが成功を返す位置を名前の同期と L の記録の後にした（§0.6） |
+| r20 | r19 の設計書と検査モデルの再レビュー（両 PR とも可、設計書 Low 2 件、モデル Low 2 件） | 規則は変えず、参照実装の表と参照一覧と状態の数を規則表と §13.6 に合わせ、何も変わっていない `converge()` がモデルで manifest を書かないようにした（§11.7） |
 
 r13 までの本文は、この PR のコミット `40a7818` にある。レビューとの対応表（r1〜r13 の §11）も同じコミットにある。
 
@@ -93,6 +94,8 @@ close の約束も 2 つに分けた。r16 は、close とその後の Drop の�
 残りの指摘（記録の自己検査、末尾の確かめ方、出荷済みの外部の約束、結果の分からない書き込み、費用の計測）の扱いは §11.4 の表にある。
 
 ### 0.5 r18 で変えた理由
+
+この節の状態の数は、r18 のモデルで出した数である。現在のモデルの数は §13.6 にある。
 
 r15 の設計書のレビュー（[alopex-db/docs#60 review 6408376897](https://github.com/alopex-db/docs/pull/60#pullrequestreview-6408376897)、22 件）のうち、r16 と r17 で 10 件を閉じた。残る 12 件を原因ごとにまとめると 5 つになる。原因ごとに手本を先に探し、設計の穴は、直す前に、r17 の規則に戻したモデルで反例として再現した（§13.6）。指摘ごとの対応は §11.5 にある。
 
@@ -455,7 +458,7 @@ L1 の手順は、出荷済みの手順と、次の 19 の規則で決まる。T
 - 結果の分からない取り込みは R-UNC で閉じる。表を残し、確定は再生と `lsm.wal` の耐久で決める。
 - R-REC と R-SST は、記録と表のバイトが壊れていたら、それを使う前に気づいて失敗する（空として開かない）ための規則で、モデルにない（§5.9）。
 
-**規則を 1 つ外すと何が起きるか。** 外すための定数がある 15 の規則の 24 の定数を 1 つずつ外した 24 の構成は、どれも反例になった（§13.6 の表。状態の数は r19 のモデルのもの）。たとえば、R-FENCE の順を逆にすると、`lsm.wal` を置いた直後の強制終了で manifest のないサイドカーが残り、開けない。R-SEQ で R-FENCE が位置を収束した LSN にしないと、サイドカーを作った直後の強制終了の後の open が、`X.alopex` にある版より小さい時刻を出す（`no_init_pos`、44 状態）。R-SEQ で Flush が `flushed_lsn` を書かないと、manifest を置き換えた直後の強制終了の後の open が、集合に入った記録を再生し、同じ記録を 2 か所が持つ（`no_applied`、294 状態）。R-MIG で manifest を読むと、置き換えの途中の強制終了の後に v0.8.17 がそのサイドカーに書き、新しい版が古い manifest で開いて、その書き込みが見えない。R-MAN がなく `sst/` の一覧で集合を決めると、Compaction が入力を 1 つずつ消す途中の強制終了で、消した値が戻る。R-ADMIT がないと、close の追記の途中に応答した commit が、close の成功の後の `X.alopex` にない（`no_commit_lock`、668 状態）。R-A-APPEND が表の置き場を manifest で決めると、R-A-REWRITE の後に開き直した close が、すでに `X.alopex` にある表をもう一度足し、footer に同じ表が 2 回載る。R-A-OPEN が末尾の footer を使うと、close がセクションを足した直後の強制終了で、表のバイトが footer に見え、open がそれを使って開けない（`adopt_end_footer`、2,395 状態）。R-A-OPEN が書き直し先を L に書き直さないと、次の追記の後の強制終了で、書き直し先は末尾と合わなくなり、古い L は書き直した `X.alopex` の途中を指すので、使える footer がない（`no_rerecord`、45,504 状態）。R-CONV が印を付けるだけだと、`converge()` が戻った後の `X.alopex` に応答済みの commit がない（`converge_mark_only`、27 状態）。書き直しの rename の直後に成功を返すと、名前がまだ耐久でない（`return_early`、100 状態）。R-PRUNE で Drop が最新かどうかを見ないと、close の後の commit が `lsm.wal` ごと消える（`drop_not_current`、164 状態）。R-PUB がなく、open が見た名前を同期せずに commit を受け付けると、その後の電源断で open が頼った名前が前に戻る。Compaction が manifest の名前の同期の前に入力を消すと、電源断で戻った前の manifest が、消した表を指す。R-UNC で結果の分からない取り込みの表を消すと、次の open が記録を再生して表がなく、開けない（`delete_uncertain`、75 状態）。open が `lsm.wal` を耐久にする前に取り込みを確定とすると、その後の電源断で記録が消え、応答済みとした取り込みが消える（`decide_before_sync`、340 状態）。R-PRUNE の 2 段目がないと、電源断で `lsm.wal` だけが戻り、manifest のないサイドカーになる。R-STAGE がないと、中断した書き直しの `X.alopex.tmp` が、close の後も `X.alopex` と並んで残る。
+**規則を 1 つ外すと何が起きるか。** 外すための定数がある 15 の規則の 24 の定数を 1 つずつ外した 24 の構成は、どれも反例になった（§13.6 の表。状態の数は r20 のモデルのもの）。たとえば、R-FENCE の順を逆にすると、`lsm.wal` を置いた直後の強制終了で manifest のないサイドカーが残り、開けない。R-SEQ で R-FENCE が位置を収束した LSN にしないと、サイドカーを作った直後の強制終了の後の open が、`X.alopex` にある版より小さい時刻を出す（`no_init_pos`、44 状態）。R-SEQ で Flush が `flushed_lsn` を書かないと、manifest を置き換えた直後の強制終了の後の open が、集合に入った記録を再生し、同じ記録を 2 か所が持つ（`no_applied`、294 状態）。R-MIG で manifest を読むと、置き換えの途中の強制終了の後に v0.8.17 がそのサイドカーに書き、新しい版が古い manifest で開いて、その書き込みが見えない。R-MAN がなく `sst/` の一覧で集合を決めると、Compaction が入力を 1 つずつ消す途中の強制終了で、消した値が戻る。R-ADMIT がないと、close の追記の途中に応答した commit が、close の成功の後の `X.alopex` にない（`no_commit_lock`、668 状態）。R-A-APPEND が表の置き場を manifest で決めると、R-A-REWRITE の後に開き直した close が、すでに `X.alopex` にある表をもう一度足し、footer に同じ表が 2 回載る。R-A-OPEN が末尾の footer を使うと、close がセクションを足した直後の強制終了で、表のバイトが footer に見え、open がそれを使って開けない（`adopt_end_footer`、2,395 状態）。R-A-OPEN が書き直し先を L に書き直さないと、次の追記の後の強制終了で、書き直し先は末尾と合わなくなり、古い L は書き直した `X.alopex` の途中を指すので、使える footer がない（`no_rerecord`、45,504 状態）。R-CONV が印を付けるだけだと、`converge()` が戻った後の `X.alopex` に応答済みの commit がない（`converge_mark_only`、27 状態）。書き直しの rename の直後に成功を返すと、名前がまだ耐久でない（`return_early`、103 状態）。R-PRUNE で Drop が最新かどうかを見ないと、close の後の commit が `lsm.wal` ごと消える（`drop_not_current`、164 状態）。R-PUB がなく、open が見た名前を同期せずに commit を受け付けると、その後の電源断で open が頼った名前が前に戻る。Compaction が manifest の名前の同期の前に入力を消すと、電源断で戻った前の manifest が、消した表を指す。R-UNC で結果の分からない取り込みの表を消すと、次の open が記録を再生して表がなく、開けない（`delete_uncertain`、75 状態）。open が `lsm.wal` を耐久にする前に取り込みを確定とすると、その後の電源断で記録が消え、応答済みとした取り込みが消える（`decide_before_sync`、340 状態）。R-PRUNE の 2 段目がないと、電源断で `lsm.wal` だけが戻り、manifest のないサイドカーになる。R-STAGE がないと、中断した書き直しの `X.alopex.tmp` が、close の後も `X.alopex` と並んで残る。
 
 ### 5.3 取り込み（論理変更に属する表）
 
@@ -637,7 +640,7 @@ pub enum FileError {
 | R-A-OPEN（記録した位置だけを使う） | `FooterPos`。`RAtL` | `RecoverOpens` | `adopt_end_footer` |
 | R-A-OPEN（書き直し先を L に書き直す） | `OpenWal`、`Rerecord`。`RRerecord` | `RecoverOpens` | `no_rerecord` |
 | R-A-REWRITE | `RwTmp`、`RwRename` | （遷移そのもの） |  |
-| R-CONV | `CvBegin`、`Rebase`、`CvRet`、`RebaseDel`。`RConverge` | `UnitCopyAfterClose` | `converge_mark_only` |
+| R-CONV | `CvBegin`、`Rebase`、`CvRet`、`RebaseDel`、何も変わっていないときの `CloseNoop`（manifest も書かずに戻る）。`RConverge` | `UnitCopyAfterClose` | `converge_mark_only` |
 | R-PRUNE の 1 回目と R-CONV（成功を返す位置） | `Sync2`、`RwSynced`、`CvRet`。`RReturnDurable` | `ReturnAfterDurable` | `return_early` |
 | R-PRUNE（footer の後に同期してから `lsm.wal` を消す） | `Sync2`、`PruneWal`。`RSyncBeforePrune` | `NewReadsAtRest` | `prune_before_sync` |
 | R-PRUNE（`lsm.wal` の削除を同期してから残りを消す） | `PruneWal`、`SyncDir`、`PruneRest`。`RPruneOrder` | `RecoverOpens` | `prune_rest_early` |
@@ -1075,20 +1078,20 @@ L2 より上（§6〜§10）の規則は変えていない。§3.1、§3.2 は r
 
 ### 11.5 r17 から r18 への変更（docs#60 の r15 レビューの残り）
 
-残る 12 件を、原因ごとに手本を先に探して直した（原因の説明は §0.5）。モデルで確かめられる指摘は、直す前に r17 の規則に戻したモデルで反例として再現した。
+残る 12 件を、原因ごとに手本を先に探して直した（原因の説明は §0.5）。モデルで確かめられる指摘は、直す前に r17 の規則に戻したモデルで反例として再現した。下の表の状態の数は、§13.6 の外した構成の数（現在のモデル）である。r18 のモデルで出した数は §0.5 にある。
 
 | 指摘 | 重さ | 原因（§0.5） | r18 の規則（§5.2） | モデルでの確かめ方（§13.6） |
 |---|---|---|---|---|
-| [comment 4975832790](https://github.com/alopex-db/docs/pull/60#discussion_r4975832790) | Blocker | 1 footer の位置 | R-A-OPEN（記録した位置の footer だけを使う）、R-A-REWRITE（書き直し先を rename の前に manifest に書く）、書き直し先を使ったら耐久にしてから L を書き直す | `no_rerecord`（`RecoverOpens`、45,937 状態）、`loc_by_manifest`（`UniqueRest`、37,174 状態） |
-| [comment 4975832850](https://github.com/alopex-db/docs/pull/60#discussion_r4975832850) | High | 1 footer の位置 | R-A-OPEN（`lsm.wal` がある間は末尾の 64 バイトを見ない） | 表のバイトが footer に見える場合（`Forge`）。`adopt_end_footer`（`RecoverOpens`、2,451 状態） |
+| [comment 4975832790](https://github.com/alopex-db/docs/pull/60#discussion_r4975832790) | Blocker | 1 footer の位置 | R-A-OPEN（記録した位置の footer だけを使う）、R-A-REWRITE（書き直し先を rename の前に manifest に書く）、書き直し先を使ったら耐久にしてから L を書き直す | `no_rerecord`（`RecoverOpens`、45,504 状態）、`loc_by_manifest`（`UniqueRest`、37,147 状態） |
+| [comment 4975832850](https://github.com/alopex-db/docs/pull/60#discussion_r4975832850) | High | 1 footer の位置 | R-A-OPEN（`lsm.wal` がある間は末尾の 64 バイトを見ない） | 表のバイトが footer に見える場合（`Forge`）。`adopt_end_footer`（`RecoverOpens`、2,395 状態） |
 | [comment 4975832825](https://github.com/alopex-db/docs/pull/60#discussion_r4975832825) | High | 2 採番と所有 | R-SEQ（Flush は集合と `flushed_lsn` を 1 回の manifest の置き換えで書き、回復はそれより後だけを再生する） | `no_applied`（`NoDoubleOwn`、294 状態） |
 | [comment 4975832885](https://github.com/alopex-db/docs/pull/60#discussion_r4975832885) | High | 2 採番と所有 | R-SEQ（R-FENCE が `checkpoint.meta` と `flushed_lsn` を footer の `wal_sequence_number` にし、次の位置をその次から始める。出荷済みの D5 と同じ） | `no_init_pos`（`MonoTs`、44 状態） |
 | [comment 4975832858](https://github.com/alopex-db/docs/pull/60#discussion_r4975832858) | High | 3 commit の受付 | R-CONV（`converge()` は `X.alopex` に応答済みの commit をすべて入れて耐久にしてから戻る。出荷済みの約束のまま） | `converge_mark_only`（`UnitCopyAfterClose`、27 状態） |
-| [comment 4975832910](https://github.com/alopex-db/docs/pull/60#discussion_r4975832910) | High | 3 commit の受付 | R-ADMIT（close と `converge()` は始まりから戻るまで commit のロックを持つ）、R-PRUNE（close の後に commit があれば Drop が収束し直してから `lsm.wal` を消す） | `no_commit_lock`（`UnitCopyAfterClose`、670 状態）、`drop_not_current`（`OldNeverWrong`、164 状態） |
+| [comment 4975832910](https://github.com/alopex-db/docs/pull/60#discussion_r4975832910) | High | 3 commit の受付 | R-ADMIT（close と `converge()` は始まりから戻るまで commit のロックを持つ）、R-PRUNE（close の後に commit があれば Drop が収束し直してから `lsm.wal` を消す） | `no_commit_lock`（`UnitCopyAfterClose`、668 状態）、`drop_not_current`（`OldNeverWrong`、164 状態） |
 | [comment 4975832895](https://github.com/alopex-db/docs/pull/60#discussion_r4975832895) | High | 4 結果の分からない取り込み | R-UNC（表を消さず writer を止め、回復が記録を再生して `lsm.wal` を耐久にしてから確定を決める） | `delete_uncertain`（`RecoverOpens`、75 状態）、`decide_before_sync`（`AckedSurvive`、340 状態） |
 | [comment 4975832802](https://github.com/alopex-db/docs/pull/60#discussion_r4975832802) | Blocker | 5 記録の形式 | R-SST（表を初めて枝刈りに使う前に、バイトの外の期待値で 1 度確かめる） | モデルにない（記録を値として持つため）。§13.1 の試験で確かめる |
-| [comment 4975832809](https://github.com/alopex-db/docs/pull/60#discussion_r4975832809) | Blocker | 5 記録の形式 | R-VER（`lsm.wal` の版 4、commit 記録は種類 4。欄の並びは §6.1） | `wal_format_new`（`OldReadsAtRest`、317 状態）は版の締め出しだけを見る。欄の並びは §13.1 の試験 |
-| [comment 4975832817](https://github.com/alopex-db/docs/pull/60#discussion_r4975832817) | High | 5 記録の形式 | R-VER（サイドカーの `lsm.wal` は版 4、`X.alopex` の Metadata の `wal_format_version` は 2 のまま） | `wal_format_new`（`OldReadsAtRest`、317 状態） |
+| [comment 4975832809](https://github.com/alopex-db/docs/pull/60#discussion_r4975832809) | Blocker | 5 記録の形式 | R-VER（`lsm.wal` の版 4、commit 記録は種類 4。欄の並びは §6.1） | `wal_format_new`（`OldReadsAtRest`、407 状態）は版の締め出しだけを見る。欄の並びは §13.1 の試験 |
+| [comment 4975832817](https://github.com/alopex-db/docs/pull/60#discussion_r4975832817) | High | 5 記録の形式 | R-VER（サイドカーの `lsm.wal` は版 4、`X.alopex` の Metadata の `wal_format_version` は 2 のまま） | `wal_format_new`（`OldReadsAtRest`、407 状態） |
 | [comment 4975832948](https://github.com/alopex-db/docs/pull/60#discussion_r4975832948) | High | 5 記録の形式 | R-REC（manifest は版、長さ、CRC32 を持ち、使う前に確かめる。版と CRC の検査は `checkpoint.meta`、長さは WAL の 1 件の枠から写す） | モデルにない。§13.1 の試験で確かめる |
 | [comment 4975832929](https://github.com/alopex-db/docs/pull/60#discussion_r4975832929) | Medium | 計測 | 規則は変えない。何も変わっていない close は何も書かない（D6、`CloseNoop`） | §13.4 の計測の項目に足した |
 
@@ -1108,8 +1111,19 @@ r16 で閉じた 2 件は、r18 で扱いを変えた。
 | 設計書：§16 と §18 が、戻した `converge()` と外した R-A-SYNC1 を古い指示のまま（[comment 4975832858](https://github.com/alopex-db/docs/pull/60#discussion_r4975832858) の後段） | High | 1 | §16 の `converge()` を R-CONV の約束に、file-format-comparison の更新文を 1 回の同期に、§18 の実装順 1 を r18 の規則の一覧にした。決定 2 の manifest の形も R-REC に直した | `converge_mark_only`（`UnitCopyAfterClose`） |
 | 設計書：R-REC が `checkpoint.meta` に全体の長さがあると書いている | Medium | 2 | 版と CRC は `checkpoint.meta`（固定 24 バイト）、長さは WAL の 1 件の枠、と §0.5、§5.1、§5.2、§14、§15 と台帳で書き分けた | 出荷済みのコード（checkpoint.rs L10–L80、wal.rs L412–L458）を開いて確かめた。モデルの外 |
 | 設計書：§11.5 が、書き直し先の記録順を R-REC に付けている | Low | 2 | §11.5 のその欄を R-A-REWRITE にした | モデルでは `RwTmp` が manifest に書いてから `RwRename` する |
-| モデル：close と `converge()` の戻りが、L の更新と、書き直しのディレクトリの同期より前にある | High | 3 | 不変条件 `ReturnAfterDurable` を足し、戻る位置を `RwSynced`（名前の同期の後）と `CvRet`（L を書いた manifest の同期の後）に移した。`UnitCopyAfterClose` は戻った後の窓を変数 `ret` で見る | r18 の順で反例（80 状態と 158 状態）。外す構成 `return_early`（`ReturnAfterDurable`、100 状態） |
+| モデル：close と `converge()` の戻りが、L の更新と、書き直しのディレクトリの同期より前にある | High | 3 | 不変条件 `ReturnAfterDurable` を足し、戻る位置を `RwSynced`（名前の同期の後）と `CvRet`（L を書いた manifest の同期の後）に移した。`UnitCopyAfterClose` は戻った後の窓を変数 `ret` で見る | r18 の順で反例（80 状態と 158 状態）。外す構成 `return_early`（`ReturnAfterDurable`、r19 のモデルで 100 状態。r20 のモデルでは 103 状態、§13.6） |
 | モデル：先頭のコメントが外した同期の順を残している | Low | 1 | 先頭のコメントを、footer の後に 1 回の同期、書き直しは rename の後のディレクトリの同期、`converge()` は L の記録の後に戻る、に直した | コメントだけの変更 |
+
+### 11.7 r19 から r20 への変更（r19 の再レビュー）
+
+依頼者が 2026-12-19 に共有した r19 の再レビュー（両 PR とも可、PR には投稿されていない）の Low 4 件。規則と要件は変えていない。
+
+| 指摘 | 重さ | r20 の直し方 | 確かめ方 |
+|---|---|---|---|
+| 設計書：§15 の左列が、外した「ヘッダーの前と後の同期」を本書の要素のままにしている | Low | 左列を「末尾にヘッダーを書き、その後に 1 回同期する」にした。前と後の同期は、右列の CouchDB と btree.c の説明だけに残した | §3.5 と R-A-FOOT（footer の後の 1 回）と同じ |
+| 設計書：末尾の参照一覧が r16 のモデル（`840b61f1`、構成 4 と 9、r16 の証跡）のまま。§11.5 の状態の数が §13.6 と違う | Low | 参照一覧を §13.6 と同じコミット、8 と 24 の構成、r20 の証跡にした。§11.5 の数を §13.6 の数にし、§0.5 の数は r18 のモデルの数だと書いた | §13.6 の表と突き合わせた |
+| モデル：台帳の先例の文が、外した同期の順（追記、同期、ヘッダー、同期）を遷移が写すものとして書いている。シナリオの R-A-FOOT の行が r19 の構成を書いていない | Low | 台帳を「CouchDB と btree.c はヘッダーの前と後で同期する。このモデルの追記は footer の後の 1 回だけで、規則を入れた構成の `RSync1` は `"none"`」にした。シナリオに、r19 と r20 の 8 構成も `"none"` と書いた | 規則を入れた 8 構成の `RSync1` を確かめた |
+| モデル：何も変わっていない `converge()` が `Rebase` に入り、manifest を置き換える。R-CONV は「何も書かない」 | Low | `CloseNoop` で、耐久な manifest がすでに今の末尾を L として記録し、書き直しの途中でなければ（`CvSettled`）、`Rebase` に入らずにその場で成功を返すようにした。ファイルを書く close の `CloseNoop` は変えていない | この遷移に届くことを 9 状態の行動で確かめた。`converge()` を含む規則を入れた構成と、関係する外した構成を回し直した（§13.6） |
 
 ## 12. 用途別最適化の配置
 
@@ -1143,7 +1157,7 @@ r16 で閉じた 2 件は、r18 で扱いを変えた。
 - **v0.8.6 の印と `X.alopex.d/` だけの DB。** 最初の close で `X.alopex` ができ、`X.alopex.d/` がなくなること。
 - **同期の失敗（W）。** すべての `sync` に失敗を注入し、(1) 同じ処理が再試行せず writer が止まり、成功を返さないこと（release/v0.8.17 L210–L211）、(2) その後の close が回復で確定した状態を決めてから `X.alopex` に書くか、書けなければエラーを返してサイドカーを残すこと（§3.3.1）、(3) 止まった後に開き直して電源断を入れても、応答済みの集合が成り立つこと。
 - **採番と所有の位置（R-SEQ）。** `wal_sequence_number`=100 の `X.alopex` だけから開き、`checkpoint.meta` と `flushed_lsn` が 100、最初の commit の LSN が 101 であること。R-FENCE の各段階の直後に止めて開き直しても、次の commit の時刻が応答済みの時刻より大きいこと（`no_init_pos` の反例の手順）。取り込みを含む Flush の manifest の置き換えの後、`checkpoint.meta` の前で止めて開き、その取り込みの表が集合に 1 回だけあり、Flush 前の表として二重に持たないこと（`no_applied` の反例の手順）。
-- **commit の受付と close、`converge()`（R-ADMIT、R-CONV）。** 別のスレッドから commit を続けながら close と `converge()` を呼び、各段階（Flush、セクション、索引、footer、同期）の間に commit を割り込ませる。close と `converge()` が成功を返したときに、それまでに応答した commit がすべて、その時点の `X.alopex` の単体のコピーにあること（`no_commit_lock`、`converge_mark_only` の反例の手順）。close の後に commit した値が、Drop の後の `X.alopex` にあること（`drop_not_current` の反例の手順）。何も変えずに close したとき、`X.alopex` のバイトと長さが変わらないこと（`CloseNoop`）。書き直しの close が、rename の後の親ディレクトリの同期より前に成功を返さないこと、`converge()` が、L を新しい末尾にした manifest の置き換えが終わる前に戻らないこと（`return_early` の反例の手順。同期と置き換えに遅延を注入して、戻りの時刻と比べる）。
+- **commit の受付と close、`converge()`（R-ADMIT、R-CONV）。** 別のスレッドから commit を続けながら close と `converge()` を呼び、各段階（Flush、セクション、索引、footer、同期）の間に commit を割り込ませる。close と `converge()` が成功を返したときに、それまでに応答した commit がすべて、その時点の `X.alopex` の単体のコピーにあること（`no_commit_lock`、`converge_mark_only` の反例の手順）。close の後に commit した値が、Drop の後の `X.alopex` にあること（`drop_not_current` の反例の手順）。何も変えずに close したとき、`X.alopex` のバイトと長さが変わらないこと。何も変えずに `converge()` を呼んだとき、`X.alopex` も manifest も書かないこと（どちらも `CloseNoop`）。書き直しの close が、rename の後の親ディレクトリの同期より前に成功を返さないこと、`converge()` が、L を新しい末尾にした manifest の置き換えが終わる前に戻らないこと（`return_early` の反例の手順。同期と置き換えに遅延を注入して、戻りの時刻と比べる）。
 - **結果の分からない取り込み（R-UNC）。** 取り込みの commit 記録を全部書いた後で同期だけを失敗させ、writer が止まり、表が `sst/` に残ること（`delete_uncertain` の反例の手順）。開き直して記録が残っていれば取り込みが全件見え、残っていなければ見えないこと。開き直した直後、`lsm.wal` の名前を耐久にする前に電源断を入れても、応答済みと扱った取り込みが消えないこと（`decide_before_sync` の反例の手順）。
 - **記録のバイト（R-REC、R-VER）。** manifest の版、長さ、本体の 1 バイト（キー範囲の境界の 1 バイトを含む）、CRC を 1 つずつ変え、どれでも open が失敗すること。manifest の長さをファイルの長さより短く、長くしても失敗すること。版 4 の `lsm.wal` の commit 記録（種類 4）を §6.1 の欄の並びで書き、読み戻して同じ値になること。v0.8.17 の通常の reader と overflow の reader が、版 4 の `lsm.wal` を書き換えずに拒むこと。
 - **表の遅延検査（R-SST）。** `X.alopex` の表と `sst/` の表のそれぞれで、Bloom のビット 1 つ、索引の境界キーの 1 バイト、データブロックの 1 バイトを変え、その表を初めて使う読み（その表を候補から外す読みを含む）がエラーになり、「キーなし」を返さないこと。同じプロセスで 2 回目以降の読みは検査を繰り返さないこと。
@@ -1214,17 +1228,17 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 
 ### 13.6 TLA+ による規則の検査
 
-§5.2 の 19 の規則のうち 17 は、設計の段階で TLA+ のモデル FM-STORAGE-003 に書き、TLC で調べた。残る 2 つ（R-REC と R-SST）は記録と表のバイトの検査で、モデルは記録を値として持つので、§13.1 の試験で確かめる。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)、[alopex-db/alopex@39ffb7f2](https://github.com/alopex-db/alopex/commit/39ffb7f289b5d192374711aac3ba5b0d7a22c5b9)）。モデルの遷移と定数には、本書の規則と同じ名前を付けている（§5.9 の表）。
+§5.2 の 19 の規則のうち 17 は、設計の段階で TLA+ のモデル FM-STORAGE-003 に書き、TLC で調べた。残る 2 つ（R-REC と R-SST）は記録と表のバイトの検査で、モデルは記録を値として持つので、§13.1 の試験で確かめる。AlopexDB の他のモデルと同じく、alopex リポジトリの `formal/` に置く（[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)、[alopex-db/alopex@27800069](https://github.com/alopex-db/alopex/commit/27800069b37cb34aa4446561ab7ae2b7f8db7d87)）。モデルの遷移と定数には、本書の規則と同じ名前を付けている（§5.9 の表）。
 
 | 台帳 | モデル | 確かめる性質（不変条件） |
 |---|---|---|
-| [`formal/inventory/FM-STORAGE-003.md`](https://github.com/alopex-db/alopex/blob/39ffb7f289b5d192374711aac3ba5b0d7a22c5b9/formal/inventory/FM-STORAGE-003.md) | [`formal/tla/storage/SidecarConvergence.tla`](https://github.com/alopex-db/alopex/blob/39ffb7f289b5d192374711aac3ba5b0d7a22c5b9/formal/tla/storage/SidecarConvergence.tla) | `AckedSurvive`、`RecoverOpens`、`OldNeverWrong`、`NewReadsAtRest`、`UnitCopyAfterClose`、`SingleFileAtRest`、`OldReadsAtRest`、`UniqueRest`、`MonoTs`、`NoDoubleOwn`、`ReturnAfterDurable`（意味は §5.9） |
+| [`formal/inventory/FM-STORAGE-003.md`](https://github.com/alopex-db/alopex/blob/27800069b37cb34aa4446561ab7ae2b7f8db7d87/formal/inventory/FM-STORAGE-003.md) | [`formal/tla/storage/SidecarConvergence.tla`](https://github.com/alopex-db/alopex/blob/27800069b37cb34aa4446561ab7ae2b7f8db7d87/formal/tla/storage/SidecarConvergence.tla) | `AckedSurvive`、`RecoverOpens`、`OldNeverWrong`、`NewReadsAtRest`、`UnitCopyAfterClose`、`SingleFileAtRest`、`OldReadsAtRest`、`UniqueRest`、`MonoTs`、`NoDoubleOwn`、`ReturnAfterDurable`（意味は §5.9） |
 
 **モデルが持つもの。**
 
 - 新しい版のプロセス：3 種類の open（`lsm.wal` なし、新しい版の `lsm.wal`、版 2 の `lsm.wal`）、R-FENCE の 2 段、R-MIG の Flush・manifest・`lsm.wal` の置き換え、書き込み（値と削除）、取り込み（表の行は時刻 0、実際の時刻は WAL の記録と manifest）、Flush の 4 段（表、manifest、`checkpoint.meta`、WAL の回収）、Compaction（2 つの表を合わせ、削除はほかに古い値を持ちうる源がないときだけ捨てる。入力の削除は別の遷移）、close の各段（セクション、Metadata と SectionIndex、footer、同期、Drop の収束し直し、`lsm.wal` の削除、親ディレクトリの同期、残りの削除）と R-A-REWRITE の 2 段（書き直し先を manifest に書いてから `X.alopex.tmp` を書いて同期、rename）。
 - 採番と所有（r18）：時刻の採番、`checkpoint.meta` と manifest の `flushed_lsn`、各行をどの表か MemTable が持つか。
-- commit の受付（r18）：close と `converge()` の各段の間に commit が入る遷移、close の後の commit、何も変わっていない close（`CloseNoop`）。`converge()`（`Conv`）は L を新しい末尾にして運転を続ける（`Rebase`）。
+- commit の受付（r18）：close と `converge()` の各段の間に commit が入る遷移、close の後の commit、何も変わっていない close（`CloseNoop`）。`converge()`（`Conv`）は L を新しい末尾にして運転を続ける（`Rebase`）。何も変わっていない `converge()` は、耐久な manifest がすでに今の末尾を L として記録していれば、`Rebase` に入らず manifest を書かずに戻る（r20、`CloseNoop`）。
 - 成功を返す位置（r19）：close は追記なら footer の後の同期（`Sync2`）、書き直しなら rename の後の親ディレクトリの同期（`RwSynced`）の後に、`converge()` は L を書いた manifest の同期の後（`CvRet`）に成功を返す。戻った後の窓を変数 `ret` で持ち、`UnitCopyAfterClose` と `ReturnAfterDurable` がその間を見る。
 - 開くときの footer（r18）：サイドカーが記録した L と書き直し先、表のバイトが footer に見える場合（`Forge`）、書き直し先を使った後の L の書き直し（`Rerecord`）。
 - 名前（r17）：サイドカーの manifest、`checkpoint.meta`、`lsm.wal` と `X.alopex` の名前について、同じ OS から見える値と媒体の値を別に持つ。rename と unlink は親ディレクトリの同期（`SyncDir`）が成功して耐久になる。電源断は名前を媒体の値に戻し、`X.alopex` の rename が耐久でなければ前の inode と `X.alopex.tmp` が戻りうる。
@@ -1233,7 +1247,7 @@ M1 の失敗原因は仮説の段階なので、検査の時点が違う 2 つ�
 - 始まりの状態 3 つ：v0.8.17 が close した `X.alopex`（`x`）、v0.8.17 が強制終了で残した版 2 のサイドカー（`v2`）、何もない（`fresh`）。
 - 強制終了（`MaxKill`）と電源断（`MaxPower`）を別々に数える。電源断は、`X.alopex` の同期していない末尾について、セクション、Metadata と SectionIndex、footer のそれぞれが残るか、途中で切れるか、消えるかのすべての組み合わせを作る。
 
-r17 の定数 `RSync1`（footer の前の同期）は、比べるために残してある。r18 と r19 の構成はどれも `"none"`（同期しない）にしている。
+r17 の定数 `RSync1`（footer の前の同期）は、比べるために残してある。r18、r19、r20 の構成はどれも `"none"`（同期しない）にしている。
 
 **結果。** 固定版の TLC（alopex の CI と同じ v1.7.4、`tla2tools.jar` の SHA-1 `bee4a54f3ee3d4afc347c3240ec2d9e93b075104`）で、`-workers 4` で調べた。どの構成も、時刻 3 まで（始まりの状態の書き込みを含む）、表 4 つ、新しい版の open 3 回まで、v0.8.17 の書き込み 1 回まで、同期の失敗 1 回までで、取り込みと Compaction を含む（`Tiny` は時刻 2、表 3）。`converge()` と、表のバイトが footer に見える場合は、状態が増えるので、キー 1 つの構成に分けた。
 
@@ -1244,11 +1258,11 @@ r17 の定数 `RSync1`（footer の前の同期）は、比べるために残し
 | `SidecarConvergenceKillPower.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 2 つ | 144,858,047（50,312,345） | — | 15 分 | 反例なし（15 分で打ち切り。全探索ではない） |
 | `SidecarConvergenceV2KillPower.cfg` | `v2` | 強制終了 1 回と電源断 1 回 | キー 2 つ | 143,550,069（50,979,812） | — | 15 分 1 秒 | 反例なし（15 分 1 秒で打ち切り。全探索ではない） |
 | `SidecarConvergenceFreshKillPower.cfg` | `fresh` | 強制終了 1 回と電源断 1 回 | キー 2 つ | 120,977,697（58,692,903） | — | 15 分 | 反例なし（15 分で打ち切り。全探索ではない） |
-| `SidecarConvergenceConvKillPower.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 1 つ、`converge()` あり | 142,361,488（43,670,888） | — | 15 分 1 秒 | 反例なし（15 分 1 秒で打ち切り。全探索ではない） |
+| `SidecarConvergenceConvKillPower.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 1 つ、`converge()` あり | 134,404,900（40,078,791） | — | 15 分 1 秒 | 反例なし（15 分 1 秒で打ち切り。全探索ではない） |
 | `SidecarConvergenceForgeKillPower.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 1 つ、表が footer に見える | 175,758,873（33,685,233） | — | 15 分 | 反例なし（15 分で打ち切り。全探索ではない） |
-| `SidecarConvergenceTiny.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 1 つ、時刻 2、表 3、`converge()` と footer に見える表の両方 | 119,837,621（46,979,923） | — | 15 分 1 秒 | 反例なし（15 分 1 秒で打ち切り。全探索ではない） |
+| `SidecarConvergenceTiny.cfg` | `x` | 強制終了 1 回と電源断 1 回 | キー 1 つ、時刻 2、表 3、`converge()` と footer に見える表の両方 | 114,007,969（43,619,416） | — | 15 分 1 秒 | 反例なし（15 分 1 秒で打ち切り。全探索ではない） |
 
-時間は、この設計の作業環境（4 コア、4 ワーカー）で測った値で、環境によって変わる。8 つの構成のうち、到達できるすべての状態を調べ終えたのは `Kill` だけで、残りの 7 つは 15 分で打ち切った。打ち切った構成が示すのは、調べた範囲に反例がないことだけである。r17 より状態が大きく増えたのは、r18 で採番、所有、commit の割り込み、記録した footer を足したためである。
+時間は、この設計の作業環境（4 コア、4 ワーカー）で測った値で、環境によって変わる。8 つの構成のうち、到達できるすべての状態を調べ終えたのは `Kill` だけで、残りの 7 つは 15 分で打ち切った。打ち切った構成が示すのは、調べた範囲に反例がないことだけである。r20 でモデルを変えたのは `converge()` の遷移だけなので、`converge()` を含む `ConvKillPower` と `Tiny` を r20 のモデルで調べ直した。ほかの 6 つは `converge()` を含まず（`Conv` が偽）、r20 で変えた分岐に入らないので、状態の空間は r19 と同じであり、数は r19 のモデルで調べたものである。r17 より状態が大きく増えたのは、r18 で採番、所有、commit の割り込み、記録した footer を足したためである。
 
 規則を 1 つずつ外した構成（`formal/tla/storage/unsafe/SidecarConvergence_<名前>.cfg`、24 個）は、すべてで反例が出た。反例を短くするため、キー 1 つで、反例が出るのに要る障害と機能だけを有効にしている（同期の失敗はどれも 1 回まで。`no_open_dir_sync`、`no_stage`、`prune_rest_early` は時刻 2、表 3）。数は 1 ワーカー（`-workers 1`）で走らせたもので、何度走らせても同じになる。手順の中の「ディレクトリの同期」は `SyncDir` である。
 
@@ -1267,7 +1281,7 @@ r17 の定数 `RSync1`（footer の前の同期）は、比べるために残し
 | `adopt_end_footer` | R-A-OPEN（記録した位置だけ） | `x`、K 1、表が footer に見える | `RecoverOpens` | 2,395 | 書き込み、Flush、close が表を足したところで強制終了、open が表のバイトを footer として使い、開けない |
 | `no_rerecord` | R-A-OPEN（耐久にしてから L を書き直す） | `x`、K 2 | `RecoverOpens` | 45,504 | 書き込み、Flush、close が R-A-REWRITE、rename の後に強制終了、open が L を書き直さない、close が索引まで書いて強制終了、open：L の footer が書き直した後のファイルにない |
 | `converge_mark_only` | R-CONV | `x`、障害なし、`converge()` | `UnitCopyAfterClose` | 27 | 書き込み、`converge()` が印だけを付けて戻る。`X.alopex` に応答済みの書き込みがない |
-| `return_early` | R-PRUNE の 1 回目と R-CONV（成功を返す位置） | `x`、障害なし、`converge()` | `ReturnAfterDurable` | 100 | close が R-A-REWRITE で `X.alopex.tmp` を書いて rename し、親ディレクトリの同期の前に成功を返す。`X.alopex` の名前がまだ耐久でない（r18 のモデルの順） |
+| `return_early` | R-PRUNE の 1 回目と R-CONV（成功を返す位置） | `x`、障害なし、`converge()` | `ReturnAfterDurable` | 103 | close が R-A-REWRITE で `X.alopex.tmp` を書いて rename し、親ディレクトリの同期の前に成功を返す。`X.alopex` の名前がまだ耐久でない（r18 のモデルの順） |
 | `prune_before_sync` | R-PRUNE（同期してから `lsm.wal` を消す） | `x`、P 1 | `NewReadsAtRest` | 1,313 | close が footer の後の同期を待たずに `lsm.wal` を消し、ディレクトリを同期する、電源断で footer が消え、新しい版が `X.alopex` だけでは開けない |
 | `prune_rest_early` | R-PRUNE（`lsm.wal` の削除が耐久になってから残りを消す） | `x`、P 1 | `RecoverOpens` | 232 | close（何も変わっていない）、`lsm.wal` を消す、同期の前に残りを消す、電源断で `lsm.wal` の削除だけが戻る、open が manifest のない `lsm.wal` を見る |
 | `drop_not_current` | R-PRUNE（最新のときだけ消す） | `x`、障害なし | `OldNeverWrong` | 164 | close（何も変わっていない）、書き込みを応答、Drop が収束し直さずにサイドカーを消す。v0.8.17 が `X.alopex` を読み、応答済みの書き込みが見えない |
@@ -1278,6 +1292,8 @@ r17 の定数 `RSync1`（footer の前の同期）は、比べるために残し
 | `no_stage` | R-STAGE | `x`、K 1 | `SingleFileAtRest` | 1,092 | close が `X.alopex.tmp` を書く、強制終了、open、close（何も変わっていない）、Drop がサイドカーを消す。`X.alopex.tmp` が残る |
 | `wal_format_new` | R-VER | `x`、障害なし | `OldReadsAtRest` | 407 | open、close が追記の Metadata に新しい WAL の版を書き、Drop がサイドカーを消す、v0.8.17 が `X.alopex` を拒む |
 | `no_materialize` | R-MAT | `x`、障害なし、取り込み | `UnitCopyAfterClose` | 1,928 | 取り込み、Flush、close が R-A-REWRITE で取り込みの表のバイトを写し、名前の同期の後に成功を返す。`X.alopex` だけを読むと行の時刻が 0 で、応答済みの時刻と合わない |
+
+**r20 で直したこと。** r19 のモデルでは、何も変わっていない `converge()` が `Rebase` に入り、L が同じでも manifest を置き換えていた。データの欠落にはならないが、R-CONV の「何も書かない」と違う。r20 では、`CloseNoop` で、耐久な manifest がすでに今の末尾を L として記録し、書き直しの途中でなければ（`CvSettled`）、`Rebase` に入らずその場で成功を返す。この遷移に届くことは、9 状態の行動（open、R-FENCE、`CvBegin`、`CloseNoop`）で確かめた。モデルは書いたバイト数を持たないので、0 バイトであることは §13.4 で測る。
 
 **r18 のモデルで再現したこと（r19）。** r18 の再レビューのモデルの High（成功を返す位置）は、直す前に r18 のモデルに `ReturnAfterDurable` を足して反例を出した。書き直しの close が rename の直後に成功を返す手順（80 状態：open、R-FENCE、close、`RwTmp`、`SyncDir`、`RwRename`）と、`converge()` が L を記録する前に戻る手順（158 状態：open、R-FENCE、`CvBegin`、追記、`Sync2`）である。直した後の構成では反例が出ず、r18 の順に戻す構成 `return_early` が反例を出す（上の表）。どちらの手順でも、反例の状態までほかの不変条件（`AckedSurvive`、`UnitCopyAfterClose` ほか）は成り立っていた。欠けていたのは、設計が成功を返す前に課した順序である。
 
@@ -1305,7 +1321,7 @@ r17 の定数 `RSync1`（footer の前の同期）は、比べるために残し
 - v0.8.6 の印と、v0.8.7 以前の DB。
 - 範囲の小ささ。キー 2 つ（`converge()` と footer に見える表はキー 1 つ）、時刻 3 まで、表 4 つ、open 3 回、強制終了と電源断は合わせて 2 回まで、同期の失敗は 1 回まで。
 
-**実行。** alopex の `formal/tla/storage` で、各構成について `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SidecarConvergence.tla` を実行する（台帳の Verification の行）。外した構成は `-workers 1` で実行する。結果の記録は [`formal/evidence/FM-STORAGE-003_20261219_r19_summary.md`](https://github.com/alopex-db/alopex/blob/39ffb7f289b5d192374711aac3ba5b0d7a22c5b9/formal/evidence/FM-STORAGE-003_20261219_r19_summary.md) にある。
+**実行。** alopex の `formal/tla/storage` で、各構成について `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SidecarConvergence.tla` を実行する（台帳の Verification の行）。外した構成は `-workers 1` で実行する。結果の記録は [`formal/evidence/FM-STORAGE-003_20261219_r20_summary.md`](https://github.com/alopex-db/alopex/blob/27800069b37cb34aa4446561ab7ae2b7f8db7d87/formal/evidence/FM-STORAGE-003_20261219_r20_summary.md) にある。
 
 ### 13.7 論理層と版の書き手の最悪の割り込み手順
 
@@ -1432,7 +1448,7 @@ r9 までの §13.6 のうち、r15 以降も同じ規則で成り立つもの�
 | サイドカー、収束、1 行ルール、コンテナの形式、close と Drop の順、旧形式の互換表 | AlopexDB の出荷済みの方式（[`docs/single-file-convergence.md`](https://github.com/alopex-db/alopex/blob/f172b390912e8cbd91ea224da5eb1bbddbf0c51a/docs/single-file-convergence.md)、v0.8.8〜v0.8.17） |
 | ロック | AlopexDB の出荷済みの方式（[`docs/single-process-lock.md`](https://github.com/alopex-db/alopex/blob/f172b390912e8cbd91ea224da5eb1bbddbf0c51a/docs/single-process-lock.md)） |
 | 版で旧版を締め出すこと、各クラッシュ点の扱い、結果の分からない書き込みの後の停止 | AlopexDB の出荷済みの方針（[`docs/wal-overflow-format.md` L155–L159](https://github.com/alopex-db/alopex/blob/f172b390912e8cbd91ea224da5eb1bbddbf0c51a/docs/wal-overflow-format.md#L155-L159)、[`docs/release/v0.8.17.md` L210–L211](https://github.com/alopex-db/alopex/blob/f172b390912e8cbd91ea224da5eb1bbddbf0c51a/docs/release/v0.8.17.md#L210-L211)） |
-| 変わった分をファイルの末尾に足し、末尾にヘッダーを書くこと。ヘッダーの前と後の同期。写して rename する回収 | CouchDB（[`couch_file.erl` `write_header` L400–L405](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L400-L405)、[`find_header` L682–L712](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L682-L712)、[ブロックの先頭のバイト L814–L821](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L814-L821)、[`couch_bt_engine.erl` `commit_data` L560–L580](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_bt_engine.erl#L560-L580)、[compaction L1197–L1208](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_bt_engine.erl#L1197-L1208)）、OpenBSD の btree.c（[`O_APPEND` L1088–L1090](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L1088-L1090)、[同期・ヘッダー・同期 L822–L824](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L822-L824)、[`btree_read_meta` L1001–L1077](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L1001-L1077)、[`btree_compact` L3058–L3108](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L3058-L3108)） |
+| 変わった分をファイルの末尾に足し、末尾にヘッダーを書き、その後に 1 回同期すること（R-A-APPEND、R-A-FOOT。手本はヘッダーの前と後で同期するが、本書は r18 で前の同期を外した）。写して rename する回収 | CouchDB（[`couch_file.erl` `write_header` L400–L405](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L400-L405)、[`find_header` L682–L712](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L682-L712)、[ブロックの先頭のバイト L814–L821](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_file.erl#L814-L821)、[`couch_bt_engine.erl` `commit_data` L560–L580](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_bt_engine.erl#L560-L580)、[compaction L1197–L1208](https://github.com/apache/couchdb/blob/40afbcfc7273f8dc47f8ef6d3394f377b9d0b629/src/couch/src/couch_bt_engine.erl#L1197-L1208)）、OpenBSD の btree.c（[`O_APPEND` L1088–L1090](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L1088-L1090)、[同期・ヘッダー・同期 L822–L824](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L822-L824)、[`btree_read_meta` L1001–L1077](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L1001-L1077)、[`btree_compact` L3058–L3108](https://github.com/openbsd/src/blob/1a16f8d7885b44952ceb5cb4e84b28edb55fa203/usr.sbin/ldapd/btree.c#L3058-L3108)） |
 | 戻るべき長さを別の記録が持つこと、記録と合わないものを使わないこと（R-A-OPEN の L と書き直し先） | SQLite の WAL（[commit の frame の `nTruncate` L1004–L1012](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/wal.c#L1004-L1012)、[salt の照合 L1032–L1047](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/wal.c#L1032-L1047)、[回復 L1543–L1556](https://github.com/sqlite/sqlite/blob/b0bd9841a570a7548fe027cecb06ade67664dafd/src/wal.c#L1543-L1556)） |
 | 比べた方式 (b)：空きブロックと 2 つのヘッダー（r15 で比べた。r16 でモデルから外した） | DuckDB（[L730–L731](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L730-L731)、[`MarkBlockAsModified` L1011–L1048](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L1011-L1048)、[`WriteHeader` L1458–L1487](https://github.com/duckdb/duckdb/blob/91843abe6b86244aefe63c4820602215a456c309/src/storage/single_file_block_manager.cpp#L1458-L1487)）、LMDB（[`mdb.c`](https://github.com/LMDB/lmdb/blob/ce201088de95d26fc0da36ba805bf2ddc2ba74ff/libraries/liblmdb/mdb.c)） |
 | 生きている表の集合を記録で決めること（manifest） | RocksDB の MANIFEST（[version_set.cc L6619–L6627](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/db/version_set.cc#L6619-L6627) が現在の集合を新しい MANIFEST に書き出し、[L6668–L6701](https://github.com/facebook/rocksdb/blob/8579995874968e654be27a7a2abf24d9ee89a75e/db/version_set.cc#L6668-L6701) が編集の記録を追記して同期し CURRENT を切り替える） |
@@ -1512,7 +1528,7 @@ r9 までの §13.6 のうち、r15 以降も同じ規則で成り立つもの�
 - `crates/alopex-sql/src/catalog/{persistent.rs, table.rs}`、`crates/alopex-sql/src/storage/key.rs`、`crates/alopex-sql/src/executor/{mod.rs, dml/row_key_migration.rs}`
 - `crates/alopex-embedded/src/{lib.rs, hnsw_cache.rs}`、`crates/alopex-server/src/http/hnsw.rs`
 
-検査モデル（alopex `840b61f1`、[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)）:
+検査モデル（alopex `27800069`、[alopex-db/alopex#1021](https://github.com/alopex-db/alopex/pull/1021)。§13.6 と同じコミット）:
 
-- `formal/tla/storage/SidecarConvergence.tla` と 4 つの構成、`formal/tla/storage/unsafe/` の 9 つの構成
-- `formal/inventory/FM-STORAGE-003.md`、`formal/scenarios/FM-STORAGE-003.md`、`formal/evidence/FM-STORAGE-003_20261218_summary.md`
+- `formal/tla/storage/SidecarConvergence.tla` と 8 つの構成、`formal/tla/storage/unsafe/` の 24 の構成
+- `formal/inventory/FM-STORAGE-003.md`、`formal/scenarios/FM-STORAGE-003.md`、`formal/evidence/FM-STORAGE-003_20261219_r20_summary.md`
