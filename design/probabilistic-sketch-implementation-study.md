@@ -204,7 +204,7 @@ DataFrame の集約は SQL と別の実装で、alopex-dataframe は alopex-core
 | XOR、binary fuse、Ribbon | 合わない | 列ストアの付属情報（§5.2 I-b） | [alopex#1043](https://github.com/alopex-db/alopex/issues/1043)（#920 の L1・L5 と #219 の後） |
 | リザーバ標本 | 合う（誤差の範囲） | DuckDB の `reservoir_quantile` の名前で | 後の版 |
 | 取り込み時の維持 | 合わない | v0.9 は R-a（要約表）。必要になれば #507 の中で R-c | R-a は v0.9。R-c は [alopex#1044](https://github.com/alopex-db/alopex/issues/1044)（#507 と #1042 の後） |
-| オプティマイザ統計 | 合わない | セグメント統計に HLL（§5.3） | [alopex#1045](https://github.com/alopex-db/alopex/issues/1045)（#502 の統計定義で採否、実装は #1042 の後） |
+| オプティマイザ統計 | 合わない | セグメント統計に HLL（§5.3） | [alopex#1045](https://github.com/alopex-db/alopex/issues/1045)（#502 の distinct 数をこの方式で持つ。実装は #1042 の後） |
 
 ## 7. 次の段階と検証
 
