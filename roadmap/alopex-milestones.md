@@ -15,7 +15,7 @@
 > package は、Alopex DB と同じバージョンを同じ `vX.Y.Z` release lane で
 > 出荷する。`alopex-sql` / Nim parser に独立した feature version や release
 > lane はない。parser contract version は FFI 互換性を検査するメタデータで
-> あり、Alopex の release version を置き換えない。現在の公開版は v0.8.15。
+> あり、Alopex の release version を置き換えない。現在の公開版は v0.8.16（2026-10-19 公開）。
 > v0.8.10〜v0.8.15も公開済み。以下の表には当時の計画表記を履歴として残すが、
 > 現在の実行 scope は GitHub milestones と Issue を正本とする。
 > v0.9.0 以降の実行状況の正本は GitHub milestones

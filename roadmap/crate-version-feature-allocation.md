@@ -6,7 +6,7 @@
 > milestone 27–32は実装テーマであり、公開は受入済み機能のまとまりで決める。
 > 以下の過去版の順序・凍結記述は履歴として残し、現行スケジュール判断には使わない。
 
-> Status: **実装・公開状況の記録** / 2026-10-11（現行公開版 v0.8.15）
+> Status: **実装・公開状況の記録** / 2026-10-11（現行公開版 v0.8.16、2026-10-19 公開）
 > 目的: 実装漏れ債務と今後の機能を、担当クレートと着手バージョンに **1つずつ明示配置** する。
 > 「全部いっぺんに」を禁じ、各機能に責任クレートと期日を持たせることで実装漏れの再発を防ぐ。
 > 関連: [distributed-implementation-gap-audit.md](../design/distributed-implementation-gap-audit.md)（漏れの棚卸し）,
@@ -24,7 +24,7 @@
 
 ### 1.1 実リリース状況 (2026-08-18、git tag / manifests を観測で確定)
 
-**Alopex v0.8.15 は公開済みで、全公開 Rust crate と Python package は同じ
+**Alopex v0.8.16 は公開済みで、全公開 Rust crate と Python package は同じ
 バージョンを使う。** v0.8.4 で parser contract `0.4.0`、v0.8.5 で release
 surface hardening、v0.8.6〜v0.8.15 で単一 node SQL correctness、portable grammar、portable functions、互換性 closure を出荷した。v0.9.0 以降の実行 scope は GitHub milestone を正本とする。
 
