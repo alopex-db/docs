@@ -20,6 +20,7 @@ Alopex DB 本体と Skulk は**独立したリポジトリ・独立したバー�
 
 - [共通Query IRとGraph trackの接続契約](design/query-graph-ir-contract.md): SQL/PGQ、Elastic Aggregation、Rust/Python、Graph演算子、transaction/snapshot、分散実行と共通試験。
 - [Graph DB機能・性能調査](tech/graph-database-feature-performance-research.md): Graph ETLの到達条件と比較基準。
+- [確率的データ構造（スケッチ）の実装方式の比較検討](design/probabilistic-sketch-implementation-study.md): 各手法が集約バケットの計算順序と状態に合うかの判定と、API・SQL・専用ストレージの方式の比較（alopex#1042）。
 
 ## Storage Architecture
 
