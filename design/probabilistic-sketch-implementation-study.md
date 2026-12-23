@@ -215,17 +215,20 @@ DataFrame の集約は SQL と別の実装で、alopex-dataframe は alopex-core
 
 ### 7.1 分散の部分状態のマージと再送（FM-SQL-SKETCH-001）
 
-規則（モデルの名前と同じ。根拠はどれも出荷済みの v0.8 の分散読み取り）:
+規則（モデルの名前と同じ。根拠はどれも出荷済みの v0.8 の分散読み取り。行は alopex@dd48f16 のもので、2026-12-23 の main 2ee98397 でも同じ）:
 
-| 規則 | 内容 | 根拠 |
-|---|---|---|
-| R-COVER | 範囲は表を重なりなく覆う | planner の `IncompleteOrOverlappingCoverage`（alopex@dd48f16:crates/alopex-cluster/src/distributed_read/planner.rs） |
-| R-FENCE | どの範囲のどの試行も 1 つの読み取りフェンスで読み、そのフェンスを反映したレプリカでだけ動く | `ReadFence`、`compatible_failover`（planner.rs:52-106） |
-| R-RANGE-ONCE | 協調ノードは範囲ごとに入力を 1 つだけ受け取り、2 つ目を拒否する | `DuplicateRange`（assembler.rs:325-342） |
-| R-ALL-RANGES | 計画したすべての範囲の入力がそろうまで結果を作らない | `prepare`（assembler.rs:344-362） |
-| R-FAIL-CLOSED | 失敗した範囲があれば読み取り全体を失敗にし、結果を残さない | 同上 |
+| 規則 | 内容 | 要る区分 | 根拠 |
+|---|---|---|---|
+| R-COVER-COMPLETE | 表のどの行もどれかの範囲に入る（漏れがない） | 両方 | planner の `IncompleteOrOverlappingCoverage`（crates/alopex-cluster/src/distributed_read/planner.rs:251-271。漏れと重なりを同じループで拒否する） |
+| R-COVER-DISJOINT | どの行も 2 つの範囲には入らない（重なりがない） | 誤差の範囲だけ | 同上 |
+| R-FENCE | どの範囲のどの試行も 1 つの読み取りフェンスで読み、そのフェンスを反映したレプリカでだけ動く | 両方 | `range_target` が反映済みのレプリカだけを候補にする（planner.rs:328-362）。worker は開く前に要求をフェンスに照らし（transport.rs `validate_before_open` 89-107、`range_fence_digest` 120-143）、その読み取り点だけを開く（worker.rs `FencedRangeReadBackend::open_read_at` 26-37） |
+| R-RANGE-ONCE | 協調ノードは範囲ごとに入力を 1 つだけ受け取り、2 つ目を拒否する | 誤差の範囲だけ | `push_range` の `DuplicateRange`（crates/alopex-sql/src/distributed_read/assembler.rs:325-342） |
+| R-ALL-RANGES | 計画したすべての範囲の終端がそろうまで結果を作らない | 両方 | `validate_range_terminals` の `MissingRangeEnd`（assembler.rs:410-445） |
+| R-FAIL-CLOSED | 失敗した範囲があれば読み取り全体を失敗にし、結果を残さない | 両方 | `validate_range_terminals` の `RangeFailed`、`prepare` が失敗時に部分結果を捨てる（assembler.rs:346-362） |
 
-結果（alopex の検証ブランチ `formal/1042-1044-sketch`、TLC v1.7.4）: 規則をすべて有効にすると、「単一と同じ」の区分も「誤差の範囲」の区分（モデルでは状態がまとめた行数）も、フェンスでの表から作った状態と一致した（79,931 状態）。規則を 1 つずつ外した 5 構成はすべて反例になった。「単一と同じ」の区分は R-RANGE-ONCE と R-COVER を外しても成り立ち（194,903 状態）、「誤差の範囲」の区分はどちらかを外すと壊れる。つまり KLL や Count-Min を正しく保つのは既存の範囲の重複拒否と範囲の被覆の検査で、集約器に冪等性は要らない（§4.4 の判断の裏付け）。
+「誤差の範囲」の区分は、状態が各行を何回取り込んだかを行ごとに比べる（モデルの `BagExact`）。合計の行数だけを比べると、漏れた行と二重に入った行が打ち消し合って誤りが見えない（漏れと重なりを同時に入れた構成で反例になる）。
+
+結果（alopex#1046、TLC v1.7.4、2026-12-23）: 規則をすべて有効にすると、両方の区分がフェンスでの表から作った状態と一致した（79,931 状態）。規則を外した 7 構成はすべて反例になった。範囲に漏れがあると「単一と同じ」の区分（HLL など）も値を落として壊れる。「単一と同じ」の区分は R-RANGE-ONCE と R-COVER-DISJOINT を外しても成り立ち（194,903 状態）、「誤差の範囲」の区分はどちらかを外すと壊れる。つまり KLL や Count-Min を正しく保つのは既存の範囲の重複拒否と重なりの検査で、集約器に冪等性は要らない（§4.4 の判断の裏付け）。範囲の漏れの検査は両方の区分に要る。
 
 ### 7.2 取り込み時の増分維持（FM-CORE-SKETCH-001）
 
@@ -236,10 +239,15 @@ DataFrame の集約は SQL と別の実装で、alopex-dataframe は alopex-core
 | R-FRONTIER | 要約と、どの commit まで反映したか（frontier）を、1 回の書き込みで永続化する | #481 の StateFrontier、#507 の DerivedState |
 | R-DELTA-AFTER | frontier の次の差分だけを commit 順に当てる。frontier 以前の差分は当てない | #507 の replay |
 | R-DELETE-REBUILD | 削除は差分として当てず、その削除を含むスナップショットで基表から作り直す | #507 の MIN/MAX の削除、HLL から値は取り除けない |
-| R-RETAIN | 永続化した frontier より後の差分は消さない。差分が欠けていたら飛ばさずに作り直す | #481 の checkpoint + replay、基表からの再構築 |
+| R-REBUILD-SNAPSHOT | 作り直しは 1 つのスナップショットで基表を読み、そのスナップショットを frontier にする。作り直しの間に commit が入っても、終わったときの commit を frontier にしない | #507 のスナップショットでの再構築 |
+| R-NO-SKIP | 次の差分がログから消えている要約は、その差分を飛ばして進めず、再起動でも読み込まない。作り直す | #481 の checkpoint + replay、基表からの再構築 |
 | R-SERVE | 問い合わせは、frontier がそのスナップショットと同じときだけ要約を使い、それ以外は基表を読む | #1044 R3 |
 
-結果: 規則をすべて有効にすると、要約は frontier での基表のスケッチと、答えは問い合わせのスナップショットでの基表のスケッチと、削除、ログの切り詰め、障害を通して一致した（障害 1 回で 148,254 状態、2 回で 247,090 状態）。規則を外した 6 構成はすべて反例になった。分散のマージと違い、ここでは「単一と同じ」の区分（HLL）も R-DELTA-AFTER が要る。作り直しで削除を取り込んだ後に、それより前の挿入を当て直すと、消えた値が戻るからである（反例: Insert, Delete, Rebuild, Insert, Apply）。
+永続化した frontier より後の差分をログに残すこと（ログの保持）は、安全の規則ではなく、作り直しを減らす最適化として分けた。安全は R-NO-SKIP が持つ。
+
+結果（alopex#1046、TLC v1.7.4、2026-12-23）: 規則をすべて有効にすると、要約は frontier での基表のスケッチと、答えは問い合わせのスナップショットでの基表のスケッチと、削除、ログの切り詰め、commit と並行する作り直し、障害を通して一致した（ログを保持して障害 1 回で 952,815 状態、2 回で 1,574,126 状態、ログを保持しないで 1,682,706 状態）。規則を外した 8 構成はすべて反例になった。R-NO-SKIP の 2 つのガード（差分を当てるとき、再起動で読み込むとき）が実際に働く状態に届くことも確かめた。作り直しが永続化した frontier より後ろで終わると、ログを保持していても次の差分が消えていることがあるので、R-NO-SKIP はログの保持と関係なく要る。分散のマージと違い、ここでは「単一と同じ」の区分（HLL）も R-DELTA-AFTER が要る。作り直しで削除を取り込んだ後に、それより前の挿入を当て直すと、消えた値が戻るからである（反例: Insert, Delete, StartRebuild, Insert, FinishRebuild, Apply）。
+
+モデルが扱わないこと: 1 つの commit は 1 行の 1 差分で、複数の差分を持つ commit、UPDATE（同じ commit 番号の削除と挿入）、削除した行の再挿入は扱わない。#1044 の設計でこれらを決めるときにモデルを広げる。
 
 ## 8. 確かめられなかったこと
 
